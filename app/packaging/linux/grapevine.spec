@@ -1,6 +1,6 @@
 Name:           grapevine
 Version:        %{app_version}
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Small native desktop window for Google Messages for Web
 License:        MIT
 URL:            https://messages.google.com/web/
@@ -42,6 +42,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 23 2026 Grapevine builder - 0.4.0-2
+- Rebuild the Linux desktop client from the current 0.4.0 source.
+
 * Wed Dec 23 2026 Grapevine builder - 0.4.0-1
 - Renamed from SMS Desk to Grapevine; replaces the sms-desk package, and the app moves
   its saved pairing to the new name on first start.

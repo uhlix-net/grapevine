@@ -1,7 +1,7 @@
-//! Grapevine — a tiny native window for Google Messages for Web (and Signal on Windows).
+//! Grapevine — a tiny native window for Google Messages for Web and Signal.
 //!
 //! The page is shown by the web engine the system already has, so no browser is bundled:
-//! Microsoft Edge WebView2 on Windows (see `win.rs`) and WebKitGTK on Linux (see `linux.rs`).
+//! Microsoft Edge WebView2 on Windows (see `desktop.rs`) and WebKitGTK on Linux (see `linux.rs`).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -11,21 +11,15 @@ use std::path::{Path, PathBuf};
 mod capture;
 #[cfg(windows)]
 mod cdp;
-#[cfg(windows)]
 mod combined;
-#[cfg(windows)]
 mod linkpreview;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(windows)]
 mod protocols;
 mod shell;
-#[cfg(windows)]
 mod signal;
-#[cfg(windows)]
 mod theme;
-#[cfg(windows)]
-mod win;
+mod desktop;
 
 pub const APP_NAME: &str = "Grapevine";
 /// What the app was called before; its data folder is carried over (see `app_folder`).
@@ -34,7 +28,7 @@ const OLD_APP_NAME: &str = "SMS Desk";
 pub const HOME_URL: &str = "https://messages.google.com/web/";
 pub const ZOOM_STEPS: [f64; 9] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75];
 
-/// Runs inside every page the app shows (Windows). Reports "status|<1 or 0>|<address>" whenever
+/// Runs inside every page the app shows. Reports "status|<1 or 0>|<address>" whenever
 /// the conversation list appears or disappears, and "chats|<records>" with the conversations
 /// the page lists (id, name, last message, time, unread), checking on page changes and every
 /// 2 seconds. `window.__smsDeskHideList(true)` moves the page's own list out of view while
@@ -569,7 +563,6 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();"#;
 
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     MessagingApps,
@@ -583,21 +576,16 @@ pub struct Args {
     /// `--url <address>`: start page (only messages.google.com pages are accepted).
     pub start_url: String,
     /// `--sample-chats`: fill the chat list with made-up rows (for checking the layout).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub sample_chats: bool,
     /// `--signal-link-check` (with `--screenshot` only): ask Signal for a linking code in the
     /// throwaway check folder and capture the code screen, proving the connection works.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub signal_link_check: bool,
     /// `--theme <name>`: colour theme for this run only (for checking how themes look).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub theme: Option<String>,
     /// `--sample-google` (with `--sample-chats`): open a made-up Google Messages chat in the
     /// app's own chat screen.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub sample_google: bool,
     /// Open a Settings tab at startup for screenshot checks.
-    #[cfg(windows)]
     pub settings_tab: Option<SettingsTab>,
 }
 
@@ -738,7 +726,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
     if let Some(url) = arg_after(&args, "--fetch-preview") {
         linkpreview::print_preview(&url);
         return;
@@ -752,7 +739,6 @@ fn main() {
         signal_link_check: args.iter().any(|a| a == "--signal-link-check"),
         theme: arg_after(&args, "--theme"),
         sample_google: args.iter().any(|a| a == "--sample-google"),
-        #[cfg(windows)]
         settings_tab: if args.iter().any(|a| a == "--show-about") {
             Some(SettingsTab::About)
         } else if args.iter().any(|a| a == "--show-options") {
@@ -763,7 +749,7 @@ fn main() {
     };
 
     #[cfg(windows)]
-    let code = win::run(parsed);
+    let code = desktop::run(parsed);
     #[cfg(target_os = "linux")]
     let code = linux::run(parsed);
     #[cfg(not(any(windows, target_os = "linux")))]

@@ -3,7 +3,7 @@
 //! the window reads `State` and sends `Command`s.
 //!
 //! Everything is kept in an encrypted database under %LOCALAPPDATA%\Grapevine\Signal. Its key
-//! is protected with Windows' own per-user encryption (DPAPI), like browsers protect logins.
+//! is protected by Windows DPAPI or the Linux desktop keyring.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,9 @@ use tokio::sync::mpsc;
 
 type Mgr = Manager<SqliteStore, Registered>;
 
+#[cfg(target_os = "linux")]
+const DEVICE_NAME: &str = "Grapevine (Linux)";
+#[cfg(windows)]
 const DEVICE_NAME: &str = "Grapevine (Windows)";
 
 /// Where Signal stands, as the window shows it.
@@ -1046,6 +1049,7 @@ fn save_seen(path: &Path, seen: &HashSet<String>) {
 }
 
 /// The database key, kept in a file that only this Windows user can decrypt (DPAPI).
+#[cfg(windows)]
 mod secret {
     use std::path::Path;
     use windows_sys::Win32::Foundation::LocalFree;
@@ -1141,5 +1145,92 @@ mod tests {
         assert!(back.archived.contains(&g) && back.muted.contains(&g));
         assert_eq!(back.unread.get(&g), Some(&4));
         let _ = std::fs::remove_file(dir.join("chat-settings.txt"));
+    }
+}
+// Keep the passphrase in the desktop Secret Service. Only a random lookup ID
+// lives alongside the encrypted database. Never replace an inaccessible key.
+#[cfg(target_os = "linux")]
+pub(crate) mod secret {
+    use std::io::{Read, Write};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    fn random() -> std::io::Result<String> {
+        let mut bytes = [0; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn valid(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn tool(action: &str, id: &str) -> Command {
+        let mut cmd = Command::new("/usr/bin/secret-tool");
+        cmd.arg(action);
+        if action == "store" {
+            cmd.arg("--label=Grapevine Signal database");
+        }
+        cmd.args(["application", "grapevine", "database", id]);
+        cmd
+    }
+
+    pub fn passphrase(dir: &Path) -> Result<String, String> {
+        unlock(dir).map_err(|err| format!("{err}. Unlock your desktop keyring and retry."))
+    }
+
+    fn unlock(dir: &Path) -> std::io::Result<String> {
+        use std::io::Error;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        if dir == crate::data_dir(true).join("signal") {
+            return random();
+        }
+        let path = dir.join("key-id");
+        if path.try_exists()? {
+            let id = std::fs::read_to_string(path)?;
+            if !valid(&id) {
+                return Err(Error::other("Invalid Signal key identifier"));
+            }
+            let result = tool("lookup", &id).output()?;
+            let pass = String::from_utf8_lossy(&result.stdout);
+            if result.status.success() && valid(pass.trim()) {
+                return Ok(pass.trim().to_owned());
+            }
+            return Err(Error::other("Signal key unavailable"));
+        }
+        if dir.join("signal.db3").try_exists()? {
+            return Err(Error::other("Missing Signal key identifier"));
+        }
+        let id = random()?;
+        let pass = random()?;
+        let mut child = tool("store", &id).stdin(Stdio::piped()).spawn()?;
+        let written = child.stdin.take().unwrap().write_all(pass.as_bytes());
+        if !child.wait()?.success() {
+            return Err(Error::other("Could not store Signal key"));
+        }
+        written?;
+        std::fs::File::create_new(path)?.write_all(id.as_bytes())?;
+        Ok(pass)
+    }
+
+    pub fn forget(dir: &Path) {
+        if let Ok(id) = std::fs::read_to_string(dir.join("key-id")) {
+            if valid(&id) {
+                let _ = tool("clear", &id).spawn().map(|mut child| {
+                    std::thread::spawn(move || child.wait());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn missing_key_never_replaces_existing_database() {
+        let dir = std::env::temp_dir().join(random().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("signal.db3"), b"existing").unwrap();
+        assert!(unlock(&dir).is_err());
+        assert!(!dir.join("key-id").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

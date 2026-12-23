@@ -13,11 +13,11 @@ dnf -y -q install dnf-plugins-core >/dev/null
 dnf config-manager --set-enabled crb >/dev/null 2>&1 || true
 if [ "$VARIANT" = el9 ]; then
   MANIFEST=/work/packaging/linux/el9/Cargo.toml
-  dnf -y -q install gcc make pkgconf-pkg-config rpm-build gtk3-devel webkit2gtk3-devel
+  dnf -y -q install gcc-c++ make protobuf-compiler protobuf-devel libX11-devel pkgconf-pkg-config rpm-build gtk3-devel webkit2gtk3-devel
 else
   MANIFEST=/work/Cargo.toml
   dnf -y -q install epel-release >/dev/null
-  dnf -y -q install gcc make pkgconf-pkg-config rpm-build curl gtk3-devel webkit2gtk4.1-devel libsoup3-devel
+  dnf -y -q install gcc-c++ make protobuf-compiler protobuf-devel libX11-devel pkgconf-pkg-config rpm-build curl gtk3-devel webkit2gtk4.1-devel libsoup3-devel
 fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -28,7 +28,9 @@ fi
 
 echo "== [$VARIANT] building grapevine $VERSION"
 export CARGO_TARGET_DIR="/target/$VARIANT"
-cargo build --release --manifest-path "$MANIFEST"
+export PROTOC=/work/packaging/linux/protoc
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --locked --release --manifest-path "$MANIFEST"
 BIN="$CARGO_TARGET_DIR/release/grapevine"
 
 rm -rf /rpm && mkdir -p /rpm/SOURCES

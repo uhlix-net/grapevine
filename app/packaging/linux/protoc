@@ -1,0 +1,3 @@
+#!/bin/sh
+# EL9's protoc 3.14 requires this switch for Signal's optional proto3 fields.
+exec /usr/bin/protoc --experimental_allow_proto3_optional "$@"

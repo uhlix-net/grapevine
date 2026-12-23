@@ -2,11 +2,11 @@
 <component type="desktop-application">
   <id>grapevine</id>
   <name>Grapevine</name>
-  <summary>Small native desktop window for Google Messages for Web</summary>
+  <summary>Combined desktop inbox for Google Messages and Signal</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>AGPL-3.0-only</project_license>
   <description>
-    <p>Shows Google Messages for Web in its own small window using the system's WebKitGTK engine, without bundling a browser.</p>
+    <p>Search Google Messages and Signal chats, filter unread conversations and reply from a shared inbox.</p>
   </description>
   <launchable type="desktop-id">grapevine.desktop</launchable>
   <provides>

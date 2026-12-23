@@ -4,7 +4,7 @@
 name = "grapevine"
 version = "0.4.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [[bin]]
 name = "grapevine"
@@ -17,13 +17,62 @@ webkit40 = []
 [dependencies]
 png = "0.18"
 
+# "clipboard": copy and paste in the app's own text boxes.
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
+# Link previews: the web client Signal already brings, and pictures in the common formats.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# Draws emoji in colour from the system emoji font.
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
+serde_json = "1"
+raw-window-handle = "0.6"
+# Signal, connected as a linked device of the person's phone (like Signal Desktop).
+presage = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331" }
+# Its encrypted database, using SQLCipher with Rust crypto instead of OpenSSL.
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331", default-features = false }
+sqlx = { version = "0.9.0", default-features = false, features = ["sqlite"] }
+libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-custom-crypto"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+futures = "0.3"
+qrcode = { version = "0.14", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "x11", "default_fonts"] }
+x11 = { version = "2", features = ["xlib"] }
 gtk = "0.15"
 webkit2gtk = { version = "0.18", features = ["v2_28"] }
+
+# Signal's database layer: the SQLCipher build presage is tested with.
+[patch.crates-io]
+libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b3354c9194700d08aa070f70a131a470e7dc" }
+
+# One small Signal part, patched to read its .proto file without a system-wide protoc
+# (see vendor/libsignal-account-keys/Cargo.toml).
+[patch."https://github.com/signalapp/libsignal"]
+libsignal-account-keys = { path = "../../../vendor/libsignal-account-keys" }
+
+# The everyday build (the one Play starts) is optimised too, so it runs about as fast as the
+# release build: the libraries at full speed, the app's own code nearly so. It only compiles a
+# little slower.
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# Signal's post-quantum code overflows the stack in unoptimised builds without this.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# "unwind" (not "abort") so a failure inside the Signal libraries is caught on its own thread
+# and Google Messages keeps running.
+panic = "unwind"
 strip = true

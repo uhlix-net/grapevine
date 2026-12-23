@@ -1,0 +1,42 @@
+#
+# Copyright (C) 2023 Signal Messenger, LLC.
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Unchanged copy of libsignal v0.108.2 rust/account-keys, except build.rs reads its one
+# .proto file with protobuf-codegen's pure-Rust parser instead of looking for `protoc` on
+# the system search path (cargo build steps can't be given a search path on Windows).
+
+[package]
+name = "libsignal-account-keys"
+authors = ["Signal Messenger LLC"]
+license = "AGPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+description = "Operations for various account-associated keys"
+
+[dependencies]
+libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
+
+aes = { version = "0.9.1", features = ["zeroize"] }
+argon2 = { version = "0.5.0", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
+derive_more = { version = "2.0.0", features = ["from"] }
+displaydoc = "0.2.6"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+partial-default = { version = "0.1.0", features = ["derive"] }
+password-hash = { version = "0.5.0", features = ["getrandom"] }
+protobuf = "3.7.2"
+rand = "0.9.4"
+rand_core = { version = "0.9", features = ["os_rng"] }
+serde = { version = "1.0.203", optional = true, features = ["derive"] }
+sha2 = "0.11"
+static_assertions = "1.1"
+subtle = "2.6"
+thiserror = "2.0.18"
+zerocopy = { version = "0.8.33", features = ["derive"] }
+
+[build-dependencies]
+protobuf-codegen = "3.7.2"

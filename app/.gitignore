@@ -1,0 +1,8 @@
+# What the compiler makes (rebuilt by `cargo build`; it also holds this computer's paths).
+/target/
+# Pictures and logs from test runs.
+/shots/
+/shots_err.txt
+# Finished Linux packages (made again by packaging/linux/build-rpm.sh).
+/dist/
+*.rpm

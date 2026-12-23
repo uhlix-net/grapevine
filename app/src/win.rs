@@ -1,0 +1,3590 @@
+//! Windows window. egui draws the window, the top bar and the one combined chat list.
+//! Google Messages is shown on the right by Microsoft Edge WebView2 (the web engine that ships
+//! with Windows 10/11); Signal chats are drawn by the app itself (see signal.rs).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
+
+use crate::combined::{self, GoogleChat, GoogleConv, GoogleItem, Row, Source};
+use crate::linkpreview::{self, Card, Previews, Shown};
+use crate::protocols::{self, BadgeShape, Enabled};
+use crate::signal::{self, Command, Link, QuoteRef, SignalHandle};
+use crate::theme::{self, Palette};
+use crate::{capture, cdp, parse_unread, shell, Args, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
+
+const BAR_HEIGHT: f32 = 58.0;
+/// The space around and between the window's sections.
+const GAP: f32 = 12.0;
+const CARD_RADIUS: u8 = 12;
+/// The height of a chat list row.
+const ROW_HEIGHT: f32 = 66.0;
+const GREEN: Color32 = Color32::from_rgb(30, 142, 62);
+const AMBER: Color32 = Color32::from_rgb(242, 153, 0);
+const RED: Color32 = Color32::from_rgb(217, 48, 37);
+
+static BOLD_FONT: AtomicBool = AtomicBool::new(false);
+
+/// The emoji picker's choices, by group.
+const EMOJI: &[(&str, &str)] = &[
+    ("Smileys", "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😋 😛 😜 🤪 😝 🤗 🤭 🤫 🤔 🤐 😐 😑 😶 😏 😒 🙄 😬 😴 😷 🤒 🤕 🤢 🥵 🥶 😵 🤯 🥳 😎 🤓 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 💀 💩 🤡 👻 👽 🤖"),
+    ("People", "👍 👎 👌 🤌 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🤚 🖐️ 🖖 👋 👏 🙌 👐 🤲 🤝 🙏 💪 🦾 👀 👁️ 🧠 🫶 🙋 🙆 🙅 🤷 🤦 🙇 💃 🕺 👶 🧒 👦 👧 🧑 👨 👩 🧓 👴 👵"),
+    ("Hearts", "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💯 ✨ ⭐ 🌟 💫 🔥 💥 💢 💦 💨 🎉 🎊 ✅ ❌ ❓ ❗ ⚠️ 💤"),
+    ("Nature", "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🦆 🦉 🐴 🦄 🐝 🦋 🐢 🐍 🐙 🐬 🐳 🐟 🌸 🌹 🌻 🌼 🌷 🌱 🌲 🌳 🌴 🍀 🍁 🌈 ☀️ 🌤️ ⛅ 🌧️ ⛈️ ❄️ ☃️ 🌙"),
+    ("Food", "🍎 🍊 🍋 🍌 🍉 🍇 🍓 🍒 🍑 🥭 🍍 🥥 🥑 🍅 🥕 🌽 🌶️ 🥦 🍞 🧀 🥚 🥓 🍔 🍟 🍕 🌭 🌮 🌯 🥗 🍝 🍜 🍣 🍱 🍩 🍪 🎂 🍰 🧁 🍫 🍬 🍿 ☕ 🍵 🥤 🍺 🍻 🥂 🍷 🍸"),
+    ("Activities", "⚽ 🏀 🏈 ⚾ 🎾 🏐 🏓 🎳 ⛳ 🎣 🎿 🏂 🏋️ 🚴 🏊 🎮 🎲 🧩 🎯 🎨 🎬 🎤 🎧 🎸 🎹 🎁 🎈 🏆 🥇 🚗 🚕 🚌 🚲 ✈️ 🚀 🚢 🏠 🏖️ 🏔️ 🗽 🗺️ ⏰ 📱 💻 📷 📞 💡 💰 💳 📅 📌 ✏️ 📚 🔑 🛒"),
+];
+
+/// One tap reactions on a Signal message.
+const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
+
+fn bold() -> FontFamily {
+    if BOLD_FONT.load(Ordering::Relaxed) {
+        FontFamily::Name("bold".into())
+    } else {
+        FontFamily::Proportional
+    }
+}
+
+/// State the web view's callbacks share with the window.
+#[derive(Default)]
+struct Shared {
+    loading: bool,
+    loaded_once: bool,
+    loaded_at: Option<Instant>,
+    /// How many times a page finished loading (the page forgets the app's settings each time).
+    loads: u32,
+    page_title: String,
+    url: String,
+    /// The page reports its conversation list is showing (signed in and paired).
+    connected: bool,
+    /// How many reports the page has sent (for the screenshot check's log).
+    reports: u32,
+    /// The conversations the page lists.
+    google_chats: Vec<GoogleChat>,
+    /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
+    action_result: Option<(bool, String, String)>,
+    /// The page has hidden its own chat list (or has none to hide) since it last loaded.
+    list_ready: bool,
+    /// When the page last started loading.
+    load_started: Option<Instant>,
+    /// The conversation open on the page, as last reported (with when it arrived).
+    google_conv: Option<(GoogleConv, Instant)>,
+    /// How the last text sent through the page went: (worked, reason when it didn't).
+    send_result: Option<(bool, String)>,
+    /// Real typing couldn't be used for the last text: send it the old way (`true` when the
+    /// page's Reply is already open for it).
+    send_fallback: Option<bool>,
+}
+
+/// The longest the page stays out of sight while it hides its list, so it never stays blank.
+const LIST_READY_WAIT: Duration = Duration::from_secs(4);
+
+/// An entry of a chat's options menu.
+#[derive(Clone, Copy)]
+enum RowAction {
+    /// Run this entry of the conversation's own menu on the Google Messages page.
+    Google(&'static str),
+    SignalDelete,
+    SignalArchive(bool),
+    SignalMute(bool),
+    SignalUnread(bool),
+}
+
+/// What was done to a message bubble.
+enum BubbleAction {
+    React(String),
+    Reply,
+}
+
+/// The message a reply being written quotes.
+#[derive(Clone)]
+struct Reply {
+    /// The chat it belongs to.
+    view: View,
+    who: String,
+    text: String,
+    /// Signal: the message's time and author (Signal's way of naming a message).
+    target_ms: u64,
+    author: String,
+    /// Google: the page's name for the message, and how many messages come after it.
+    key: String,
+    from_end: usize,
+}
+
+/// What the right side shows.
+#[derive(Clone, PartialEq)]
+enum View {
+    /// The Google Messages page itself: signing in and pairing, "Full Messages page", starting
+    /// a new chat, or a chat the app couldn't read.
+    Web,
+    /// Signed in with no chat picked yet.
+    Home,
+    /// A Google Messages chat, drawn natively (read from the page, which stays out of sight).
+    GoogleChat(String),
+    /// A Signal chat, drawn natively.
+    SignalChat(String),
+    /// Connecting (or disconnecting) Signal.
+    SignalSetup,
+}
+
+struct DeskApp {
+    shared: Arc<Mutex<Shared>>,
+    web_context: WebContext,
+    webview: Option<WebView>,
+    webview_error: Option<String>,
+    last_bounds: Option<[i32; 4]>,
+    /// Where the page is: 0 hidden, 1 showing in the main area, 2 running out of sight.
+    web_mode: u8,
+    zoom_index: usize,
+    unread: u32,
+    window_title: String,
+    was_focused: bool,
+    signal: SignalHandle,
+    signal_incoming: u64,
+    view: View,
+    filter: String,
+    compose: String,
+    focus_compose: bool,
+    confirm_unlink: bool,
+    /// What the page was last told about hiding its own list: (hide, page load number).
+    hide_sent: Option<(bool, u32)>,
+    /// The person asked to see Google's full page, its own chat list included.
+    page_list_shown: bool,
+    /// Show archived Signal chats at the end of the list.
+    show_archived: bool,
+    /// A short note at the top of the list (how a chat action went), with when it was set.
+    list_notice: Option<(String, Instant)>,
+    /// A Signal chat waiting for "Delete" to be confirmed: (key, name).
+    confirm_delete: Option<(String, String)>,
+    /// `--sample-chats`: open the first row's menu once, so the check picture shows it.
+    open_sample_menu: bool,
+    /// The chosen colour theme (an index into theme::THEMES).
+    theme: usize,
+    /// The page's light/dark setting last sent to the web view.
+    web_theme_sent: Option<bool>,
+    qr: Option<(String, egui::TextureHandle)>,
+    /// `--signal-link-check`: wait for Signal's linking code before taking the picture.
+    link_check: bool,
+    /// The person asked to see Google's page (new chat, a menu action, the status button), so
+    /// it isn't swapped for the app's own screen once signed in.
+    web_requested: bool,
+    /// When the open Google chat was picked (to fall back to the page if it can't be read).
+    google_opened: Option<Instant>,
+    /// A Google chat that couldn't be read and already fell back to the page once.
+    google_unreadable: Option<String>,
+    /// A note under the Google chat's message box (a text that couldn't be sent).
+    google_notice: Option<String>,
+    /// A text handed to the page that hasn't been confirmed yet, and when.
+    google_sending: Option<(String, Instant)>,
+    /// The text being sent, the old way (page script events): (as sent, without opening Reply).
+    google_fallback: Option<(String, String)>,
+    /// `--sample-google`: the made-up Google chat counts as readable.
+    sample_google: bool,
+    /// Which chat services are turned on (Options).
+    enabled: Enabled,
+    options_open: bool,
+    /// A service whose "Start over" is waiting to be confirmed.
+    confirm_reset: Option<Source>,
+    /// A Signal worker that was asked to stop, and whether its data is forgotten once it has.
+    signal_stopping: Option<(SignalHandle, bool)>,
+    /// The message the reply being written quotes.
+    reply_to: Option<Reply>,
+    /// A Google reply handed to the page: kept so a refusal can say why.
+    google_replying: bool,
+    /// Link previews fetched in this run.
+    previews: Previews,
+    /// The link in the message box and since when it's been there (its preview is fetched once
+    /// it's been left alone a moment, so half-typed links aren't).
+    compose_link: Option<(String, Instant)>,
+    /// A link whose preview was closed in the message box (it's sent without one).
+    link_dismissed: Option<String>,
+    ctx: egui::Context,
+    // --screenshot support
+    screenshot: Option<PathBuf>,
+    start_url: String,
+    frames: u32,
+    started: Instant,
+}
+
+impl DeskApp {
+    fn new(ctx: &egui::Context, args: Args) -> Self {
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_options } =
+            args;
+        let sample_google = sample_google && sample_chats;
+        // Checks run with every service on and never change the saved choice.
+        let enabled = if screenshot.is_some() { Enabled::default() } else { Enabled::load_from(&protocols::settings_file()) };
+        // Checks use the theme they're given (or System) and never change the saved choice.
+        let theme_choice = match theme_arg.as_deref().and_then(theme::index_of) {
+            Some(i) => i,
+            None if screenshot.is_some() => theme::SYSTEM,
+            None => theme::load(),
+        };
+        theme::apply(ctx, theme_choice);
+        let link_check = signal_link_check && screenshot.is_some() && !sample_chats;
+        // Checks use a throwaway Signal folder (nothing is linked or sent there); the made-up
+        // sample list doesn't start Signal at all.
+        let signal = if sample_chats {
+            SignalHandle::off()
+        } else if !enabled.is_on(Source::Signal) {
+            SignalHandle::idle(Link::Disabled)
+        } else if screenshot.is_some() {
+            SignalHandle::start(crate::data_dir(true).join("signal"), ctx.clone())
+        } else {
+            SignalHandle::start(signal_dir(), ctx.clone())
+        };
+        let shared =
+            Arc::new(Mutex::new(Shared { loading: true, load_started: Some(Instant::now()), ..Default::default() }));
+        let mut view = if enabled.is_on(Source::Messages) { View::Web } else { View::Home };
+        // Checks never go online for previews.
+        let previews = Previews::new(ctx, screenshot.is_some());
+        let mut compose = String::new();
+        if sample_chats {
+            view = fill_samples(&shared, &signal, sample_google, &previews);
+            if sample_google {
+                // The sample Google chat shows a link being written, with its preview.
+                compose = format!("Here's the parking info: {SAMPLE_LINK_2}");
+            }
+        }
+        if link_check {
+            // Only ever in the throwaway check folder: linking first clears that folder's
+            // Signal registration.
+            signal.send(Command::Link);
+            view = View::SignalSetup;
+        }
+        Self {
+            shared,
+            web_context: WebContext::new(Some(crate::data_dir(screenshot.is_some()))),
+            webview: None,
+            webview_error: None,
+            last_bounds: None,
+            web_mode: 0,
+            zoom_index: 4,
+            unread: 0,
+            window_title: APP_NAME.to_owned(),
+            was_focused: false,
+            signal,
+            signal_incoming: 0,
+            view,
+            filter: String::new(),
+            compose,
+            focus_compose: false,
+            confirm_unlink: false,
+            hide_sent: None,
+            page_list_shown: false,
+            show_archived: false,
+            list_notice: None,
+            confirm_delete: None,
+            open_sample_menu: sample_chats && !sample_google,
+            theme: theme_choice,
+            web_theme_sent: None,
+            qr: None,
+            link_check,
+            web_requested: false,
+            google_opened: sample_google.then(Instant::now),
+            google_unreadable: None,
+            google_notice: None,
+            google_sending: None,
+            google_fallback: None,
+            sample_google,
+            enabled,
+            options_open: show_options,
+            confirm_reset: None,
+            signal_stopping: None,
+            // The sample Signal chat shows a reply being written, for the check picture.
+            reply_to: (sample_chats && !sample_google).then(|| Reply {
+                view: View::SignalChat("c:sample-1".into()),
+                who: "Alex Rivera".into(),
+                text: "Great. Are we still on for Saturday?".into(),
+                target_ms: 0,
+                author: String::new(),
+                key: String::new(),
+                from_end: 0,
+            }),
+            google_replying: false,
+            previews,
+            compose_link: None,
+            link_dismissed: None,
+            ctx: ctx.clone(),
+            screenshot,
+            start_url,
+            frames: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn create_webview(&mut self, frame: &eframe::Frame, ctx: &egui::Context, bounds: wry::Rect) {
+        let dark = self.palette(ctx).dark;
+        let bg = if dark { (32, 33, 36, 255) } else { (255, 255, 255, 255) };
+
+        let s_load = self.shared.clone();
+        let c_load = ctx.clone();
+        let s_title = self.shared.clone();
+        let s_ipc = self.shared.clone();
+        let c_ipc = ctx.clone();
+        let c_title = ctx.clone();
+
+        let start_url = self.start_url.clone();
+        use wry::WebViewBuilderExtWindows;
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            // The page spends most of its time out of sight now (its chats are drawn by the
+            // app), so keep its timers and updates at full speed while it's hidden. wry's own
+            // default switches are kept alongside.
+            .with_additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+                 --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            )
+            .with_url(start_url)
+            .with_bounds(bounds)
+            // Shown once the page has hidden its own chat list (see `page_ready`).
+            .with_visible(false)
+            .with_background_color(bg)
+            .with_focused(false)
+            .with_clipboard(true)
+            .with_devtools(false)
+            // A tiny watcher inside the page reports whether the conversation list is showing
+            // and which conversations it lists; Google Messages switches screens without
+            // reloading, so the address alone can't be trusted.
+            .with_initialization_script(STATUS_SCRIPT)
+            .with_ipc_handler(move |req| {
+                let body = req.body();
+                if let Some(rest) = body.strip_prefix("status|") {
+                    let (flag, url) = rest.split_once('|').unwrap_or((rest, ""));
+                    if let Ok(mut s) = s_ipc.lock() {
+                        s.connected = flag == "1";
+                        s.reports += 1;
+                        s.loading = false;
+                        s.loaded_once = true;
+                        if !url.is_empty() {
+                            s.url = url.to_owned();
+                        }
+                    }
+                    c_ipc.request_repaint();
+                } else if let Some(rest) = body.strip_prefix("chats|") {
+                    if let Ok(mut s) = s_ipc.lock() {
+                        s.google_chats = combined::parse_google_report(rest);
+                    }
+                    c_ipc.request_repaint();
+                } else if let Some(rest) = body.strip_prefix("msgs|") {
+                    if let Some(conv) = combined::parse_google_messages(rest) {
+                        if let Ok(mut s) = s_ipc.lock() {
+                            s.google_conv = Some((conv, Instant::now()));
+                        }
+                    }
+                    c_ipc.request_repaint();
+                } else if let Some(rest) = body.strip_prefix("send|") {
+                    let (flag, why) = rest.split_once('|').unwrap_or((rest, ""));
+                    if let Ok(mut s) = s_ipc.lock() {
+                        s.send_result = Some((flag == "ok", why.chars().take(300).collect()));
+                    }
+                    c_ipc.request_repaint();
+                } else if body.starts_with("listready|") {
+                    if let Ok(mut s) = s_ipc.lock() {
+                        s.list_ready = true;
+                    }
+                    c_ipc.request_repaint();
+                } else if let Some(rest) = body.strip_prefix("action|") {
+                    let mut parts = rest.splitn(3, '|');
+                    let ok = parts.next() == Some("ok");
+                    let act = parts.next().unwrap_or("").to_owned();
+                    let text: String = parts.next().unwrap_or("").chars().take(120).collect();
+                    if let Ok(mut s) = s_ipc.lock() {
+                        s.action_result = Some((ok, act, text));
+                    }
+                    c_ipc.request_repaint();
+                }
+            })
+            .with_on_page_load_handler(move |event, url| {
+                if let Ok(mut s) = s_load.lock() {
+                    match event {
+                        PageLoadEvent::Started => {
+                            s.loading = true;
+                            // A fresh page: keep it out of sight until its list is hidden again.
+                            s.list_ready = false;
+                            s.load_started = Some(Instant::now());
+                        }
+                        PageLoadEvent::Finished => {
+                            s.loading = false;
+                            s.loaded_once = true;
+                            s.loaded_at = Some(Instant::now());
+                            s.loads += 1;
+                        }
+                    }
+                    s.url = url;
+                }
+                c_load.request_repaint();
+            })
+            .with_document_title_changed_handler(move |title| {
+                if let Ok(mut s) = s_title.lock() {
+                    s.page_title = title;
+                }
+                c_title.request_repaint();
+            })
+            // Links in conversations open in the person's normal browser, not inside the app.
+            .with_new_window_req_handler(|url, _features| {
+                shell::open_in_browser(&url);
+                NewWindowResponse::Deny
+            })
+            // Desktop notifications for new messages; nothing else is pre-approved.
+            .with_permission_handler(|kind| match kind {
+                PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
+                _ => PermissionResponse::Default,
+            });
+
+        match builder.build_as_child(frame) {
+            Ok(webview) => {
+                self.web_mode = 0;
+                if self.screenshot.is_some() {
+                    // The check run says whether real typing's channel answers.
+                    use wry::WebViewExtWindows;
+                    cdp::plumbing_check(&webview.webview());
+                }
+                self.webview = Some(webview);
+            }
+            Err(err) => self.webview_error = Some(err.to_string()),
+        }
+    }
+
+    fn zoom(&self) -> f64 {
+        ZOOM_STEPS[self.zoom_index]
+    }
+
+    fn set_zoom(&mut self, index: usize) {
+        self.zoom_index = index.min(ZOOM_STEPS.len() - 1);
+        if let Some(wv) = &self.webview {
+            let _ = wv.zoom(self.zoom());
+        }
+    }
+
+    fn messages_connected(&self) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.connected || s.url.contains("/conversations") || !s.google_chats.is_empty()
+    }
+
+    /// The Google conversation the page has open, if any.
+    fn open_google_id(&self) -> Option<String> {
+        let s = self.shared.lock().unwrap();
+        let rest = s.url.split("/conversations/").nth(1)?;
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// Shows Google's page itself (the person asked for it, or it needs to be seen).
+    fn show_web(&mut self) {
+        self.web_requested = true;
+        if self.view != View::Web {
+            self.view = View::Web;
+            self.signal.send(Command::Open(None));
+        }
+    }
+
+    /// Back to the signed-in start screen (or the page, while not signed in).
+    fn go_home(&mut self) {
+        self.web_requested = false;
+        self.view = View::Home;
+        self.signal.send(Command::Open(None));
+    }
+
+    fn is_on(&self, source: Source) -> bool {
+        self.enabled.is_on(source)
+    }
+
+    /// Turns a chat service on or off. Off stops it and hides it with its chats; its pairing
+    /// and data stay on this computer, so turning it back on carries on where it was.
+    fn set_protocol(&mut self, source: Source, on: bool) {
+        if self.is_on(source) == on {
+            return;
+        }
+        self.enabled.set(source, on);
+        if self.screenshot.is_none() {
+            self.enabled.save_to(&protocols::settings_file());
+        }
+        match source {
+            // Google's page is made again on the next frame when it's turned back on; its
+            // sign-in stays in the web engine's folder.
+            Source::Messages => self.drop_webview(),
+            Source::Signal => {
+                if on {
+                    self.start_signal();
+                } else {
+                    self.stop_signal(false);
+                }
+            }
+        }
+        if self.reply_to.as_ref().is_some_and(|r| !self.view_allowed(&r.view)) {
+            self.reply_to = None;
+        }
+        self.fix_view();
+    }
+
+    /// Forgets a service's sign-in or link so it can be set up again from scratch.
+    fn reset_protocol(&mut self, source: Source) {
+        self.reply_to = None;
+        match source {
+            Source::Messages => {
+                if let Some(wv) = &self.webview {
+                    let _ = wv.clear_all_browsing_data();
+                    let _ = wv.load_url(crate::HOME_URL);
+                }
+                self.fresh_shared();
+                self.page_list_shown = false;
+                self.web_requested = false;
+                self.google_unreadable = None;
+                self.view = View::Web;
+                self.notice("Google Messages was reset. Pair your phone again to see your texts.");
+            }
+            Source::Signal => {
+                if self.signal.lock().link == Link::Ready {
+                    // Unlinks from the phone and clears the messages kept here.
+                    self.signal.send(Command::Unlink);
+                } else {
+                    // Not linked (or broken): stop it, then its folder is cleared and it starts fresh.
+                    self.stop_signal(true);
+                }
+                self.view = View::SignalSetup;
+                self.notice("Signal was reset. Link it to your phone again to see your chats.");
+            }
+        }
+    }
+
+    fn fresh_shared(&self) {
+        *self.shared.lock().unwrap() = Shared { loading: true, load_started: Some(Instant::now()), ..Default::default() };
+    }
+
+    fn drop_webview(&mut self) {
+        if let Some(wv) = self.webview.take() {
+            let _ = wv.focus_parent();
+        }
+        self.web_mode = 0;
+        self.last_bounds = None;
+        self.hide_sent = None;
+        self.web_theme_sent = None;
+        self.google_sending = None;
+        self.fresh_shared();
+    }
+
+    fn start_signal(&mut self) {
+        // A worker still stopping keeps the database open; the next one starts once it ends.
+        self.signal = if self.signal_stopping.is_some() || self.screenshot.is_some() {
+            SignalHandle::idle(Link::Starting)
+        } else {
+            SignalHandle::start(signal_dir(), self.ctx.clone())
+        };
+    }
+
+    fn stop_signal(&mut self, forget: bool) {
+        let shown = if forget && self.is_on(Source::Signal) { Link::Starting } else { Link::Disabled };
+        let mut old = std::mem::replace(&mut self.signal, SignalHandle::idle(shown));
+        old.stop();
+        match &mut self.signal_stopping {
+            // Already stopping one: the new handle had no worker, so only the flag carries over.
+            Some((_, f)) => *f |= forget,
+            None => self.signal_stopping = Some((old, forget)),
+        }
+    }
+
+    /// Once a stopped Signal worker has ended: clear its folder when starting over, and start
+    /// a new one when Signal is on.
+    fn poll_signal(&mut self) {
+        let Some((old, forget)) = &self.signal_stopping else { return };
+        if !old.finished() {
+            self.ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        let forget = *forget;
+        self.signal_stopping = None;
+        if forget && self.screenshot.is_none() {
+            forget_signal_folder();
+        }
+        if self.is_on(Source::Signal) {
+            self.start_signal();
+        } else {
+            self.signal = SignalHandle::idle(Link::Disabled);
+        }
+    }
+
+    fn view_allowed(&self, view: &View) -> bool {
+        match view {
+            View::Web | View::GoogleChat(_) => self.is_on(Source::Messages),
+            View::SignalChat(_) | View::SignalSetup => self.is_on(Source::Signal),
+            View::Home => true,
+        }
+    }
+
+    /// A screen that belongs to a service that's turned off goes back to the start screen.
+    fn fix_view(&mut self) {
+        if !self.view_allowed(&self.view) {
+            self.view = View::Home;
+            self.web_requested = false;
+            self.page_list_shown = false;
+        }
+    }
+
+    /// A service's light colour and words for the top bar and Options.
+    fn status(&self, source: Source, blue: Color32) -> (Color32, String) {
+        if !self.is_on(source) {
+            return (Color32::GRAY, "off".to_owned());
+        }
+        match source {
+            Source::Messages => {
+                let (loading, loaded_once) = {
+                    let s = self.shared.lock().unwrap();
+                    (s.loading, s.loaded_once)
+                };
+                let connected = self.messages_connected();
+                if self.webview_error.is_some() {
+                    (RED, "web engine not available".to_owned())
+                } else if loading && !loaded_once && !connected {
+                    (Color32::GRAY, "connecting…".to_owned())
+                } else if loading && !connected {
+                    (Color32::GRAY, "loading…".to_owned())
+                } else if !connected {
+                    (AMBER, "sign in or pair your phone".to_owned())
+                } else if self.unread > 0 {
+                    (blue, format!("{} unread", self.unread))
+                } else {
+                    (GREEN, "connected".to_owned())
+                }
+            }
+            Source::Signal => {
+                let s = self.signal.lock();
+                let unread: u32 = s.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum();
+                match &s.link {
+                    Link::Starting => (Color32::GRAY, "starting…".to_owned()),
+                    Link::NotLinked => (AMBER, "not connected".to_owned()),
+                    Link::Requesting | Link::Scan(_) | Link::Finishing => (AMBER, "linking…".to_owned()),
+                    Link::Ready if s.catching_up => (Color32::GRAY, "catching up…".to_owned()),
+                    Link::Ready if unread > 0 => (blue, format!("{unread} unread")),
+                    Link::Ready => (GREEN, "connected".to_owned()),
+                    Link::Failed(_) => (RED, "problem".to_owned()),
+                    Link::Off => (Color32::GRAY, "off during checks".to_owned()),
+                    Link::Disabled => (Color32::GRAY, "off".to_owned()),
+                }
+            }
+        }
+    }
+
+    /// Where a service's status chip leads: its sign-in or connection screen.
+    fn open_protocol(&mut self, source: Source) {
+        match source {
+            Source::Messages => self.show_web(),
+            Source::Signal => {
+                self.view = View::SignalSetup;
+                self.signal.send(Command::Open(None));
+            }
+        }
+    }
+
+    fn open_row(&mut self, row: &Row) {
+        if self.reply_to.as_ref().is_some_and(|r| {
+            r.view
+                != match row.source {
+                    Source::Messages => View::GoogleChat(row.key.clone()),
+                    Source::Signal => View::SignalChat(row.key.clone()),
+                }
+        }) {
+            self.reply_to = None;
+        }
+        match row.source {
+            Source::Messages => {
+                self.page_list_shown = false;
+                self.web_requested = false;
+                if self.view != View::GoogleChat(row.key.clone()) {
+                    self.compose.clear();
+                    self.google_notice = None;
+                    self.google_sending = None;
+                }
+                self.view = View::GoogleChat(row.key.clone());
+                self.google_opened = Some(Instant::now());
+                self.focus_compose = true;
+                self.signal.send(Command::Open(None));
+                if combined::safe_id(&row.key) {
+                    if let Some(wv) = &self.webview {
+                        // Open it on the page (out of sight), which then reports its messages:
+                        // click the conversation there (instant), or go to its address.
+                        let id = &row.key;
+                        let js = format!(
+                            "(()=>{{const want='{id}';\
+                             const a=[...document.querySelectorAll('a[href*=\"/conversations/\"]')].find(e=>{{\
+                             const m=(e.getAttribute('href')||'').match(/\\/conversations\\/([A-Za-z0-9_-]+)/);return m&&m[1]===want;}});\
+                             if(a)a.click();else location.href='https://messages.google.com/web/conversations/'+want;}})()"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                        // Typing goes to the app's own message box, not the page.
+                        let _ = wv.focus_parent();
+                    }
+                }
+            }
+            Source::Signal => {
+                // Clicking the open chat again also clears an unread mark set from its menu.
+                let same = self.view == View::SignalChat(row.key.clone());
+                self.web_requested = false;
+                if !same {
+                    self.view = View::SignalChat(row.key.clone());
+                    self.compose.clear();
+                }
+                if !same || row.unread > 0 {
+                    self.signal.send(Command::Open(Some(row.key.clone())));
+                }
+                self.focus_compose = true;
+            }
+        }
+    }
+
+    fn palette(&self, ctx: &egui::Context) -> &'static Palette {
+        theme::palette(self.theme, ctx.theme() == egui::Theme::Dark)
+    }
+
+    /// The colour theme picker at the foot of the chat list (it opens upward, over the list).
+    fn theme_picker(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Theme").weak());
+            let mut choice = self.theme;
+            egui::ComboBox::from_id_salt("theme-picker")
+                .selected_text(theme::THEMES[self.theme].name)
+                .width(ui.available_width().min(170.0))
+                .show_ui(ui, |ui| {
+                    let system_dark = ui.ctx().theme() == egui::Theme::Dark;
+                    for (i, t) in theme::THEMES.iter().enumerate() {
+                        let p = theme::palette(i, system_dark);
+                        let label = if i == theme::SYSTEM { "System (Windows light or dark)" } else { t.name };
+                        ui.horizontal(|ui| {
+                            // Two swatches: the list colour and the accent.
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 14.0), Sense::hover());
+                            let (left, right) = r.split_left_right_at_fraction(0.5);
+                            ui.painter().rect_filled(left, 0.0, p.list);
+                            ui.painter().rect_filled(right, 0.0, p.accent);
+                            ui.painter().rect_stroke(
+                                r,
+                                3.0,
+                                ui.visuals().widgets.noninteractive.bg_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.selectable_value(&mut choice, i, label);
+                        });
+                    }
+                });
+            if choice != self.theme {
+                self.theme = choice;
+                theme::apply(ui.ctx(), choice);
+                if self.screenshot.is_none() {
+                    theme::save(choice);
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// Ask the Google Messages page to be light or dark to match (it follows this when its
+    /// own theme setting is "System default").
+    fn sync_web_theme(&mut self, ctx: &egui::Context) {
+        let dark = self.palette(ctx).dark;
+        if self.web_theme_sent != Some(dark) {
+            if let Some(wv) = &self.webview {
+                use wry::WebViewExtWindows;
+                let _ = wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
+                self.web_theme_sent = Some(dark);
+            }
+        }
+    }
+
+    fn notice(&mut self, text: impl Into<String>) {
+        self.list_notice = Some((text.into(), Instant::now()));
+    }
+
+    /// Google's "Start chat" lives in the page's own list, which the app hides.
+    fn new_google_chat(&mut self) {
+        self.show_web();
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script(
+                "(()=>{const a=document.querySelector('a[href*=\"/conversations/new\"]');\
+                 if(a)a.click();else location.href='https://messages.google.com/web/conversations/new';})()",
+            );
+            let _ = wv.focus();
+        }
+    }
+
+    fn row_action(&mut self, row: &Row, action: RowAction) {
+        let key = row.key.clone();
+        match action {
+            RowAction::Google(act) => {
+                if !combined::safe_id(&key) {
+                    return;
+                }
+                let Some(wv) = &self.webview else { return };
+                let _ = wv.evaluate_script(&format!("window.__smsDeskAction&&window.__smsDeskAction('{key}','{act}')"));
+                self.notice(format!("{}…", google_action_words(act)));
+                // Show the page: a hidden page runs its timers slowly, and Google asks before
+                // deleting or blocking, so its question must be visible.
+                self.show_web();
+            }
+            RowAction::SignalDelete => self.confirm_delete = Some((key, row.name.clone())),
+            RowAction::SignalArchive(on) => {
+                self.signal.send(Command::Archive { key, on });
+                self.notice(if on {
+                    "Archived on this computer. It comes back when a new message arrives."
+                } else {
+                    "Moved back to the chat list."
+                });
+            }
+            RowAction::SignalMute(on) => {
+                self.signal.send(Command::Mute { key, on });
+                self.notice(if on { "Muted on this computer." } else { "Unmuted on this computer." });
+            }
+            RowAction::SignalUnread(on) => self.signal.send(Command::MarkUnread { key, on }),
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        // A service that's turned off keeps its chats out of the list.
+        let google = if self.is_on(Source::Messages) { self.shared.lock().unwrap().google_chats.clone() } else { Vec::new() };
+        let sig = if self.is_on(Source::Signal) { self.signal.lock().chats.clone() } else { Vec::new() };
+        combined::merge(&google, &sig, chrono::Local::now())
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let connected = self.messages_connected();
+        let blue = ui.visuals().hyperlink_color;
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            draw_logo(ui, 24.0);
+            ui.add_space(10.0);
+
+            // One status chip per chat service that's on: grey while starting, amber while it
+            // needs setting up, green when ready, blue with unread messages.
+            let shown: Vec<&protocols::Protocol> = protocols::ALL.iter().filter(|p| self.is_on(p.source)).collect();
+            for p in shown {
+                let (color, text) = self.status(p.source, blue);
+                let short = p.name.split_whitespace().last().unwrap_or(p.name);
+                if status_item(ui, p.source, color, &format!("{short} {text}"))
+                    .on_hover_text(format!("{} connection", p.name))
+                    .clicked()
+                {
+                    self.open_protocol(p.source);
+                }
+                ui.add_space(10.0);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ghost = |s: &str| egui::Button::new(egui::RichText::new(s).size(13.0)).frame(false).min_size(egui::vec2(0.0, 28.0));
+                if ui
+                    .add(ghost("⚙  Options"))
+                    .on_hover_text("Turn chat services on or off, or start one over")
+                    .clicked()
+                {
+                    self.options_open = true;
+                    self.confirm_reset = None;
+                }
+                if !self.is_on(Source::Messages) {
+                    return;
+                }
+                ui.add_space(6.0);
+                let on_page = self.view == View::Web;
+                let enabled = self.webview.is_some() && on_page;
+                // Zoom: one rounded group of − 100% +.
+                egui::Frame::new()
+                    .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(2, 0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let small = |s: &str| {
+                            egui::Button::new(egui::RichText::new(s).size(15.0))
+                                .frame(false)
+                                .corner_radius(12)
+                                .min_size(egui::vec2(28.0, 28.0))
+                        };
+                        if ui.add_enabled(enabled, small("+")).on_hover_text("Make the Messages page bigger").clicked() {
+                            self.set_zoom(self.zoom_index + 1);
+                        }
+                        ui.add_sized(
+                            egui::vec2(44.0, 28.0),
+                            egui::Label::new(egui::RichText::new(format!("{:.0}%", self.zoom() * 100.0)).size(12.0).weak()),
+                        );
+                        if ui.add_enabled(enabled, small("−")).on_hover_text("Make the Messages page smaller").clicked() {
+                            self.set_zoom(self.zoom_index.saturating_sub(1));
+                        }
+                    });
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(self.webview.is_some(), ghost("⟳  Reload"))
+                    .on_hover_text("Reload Google Messages")
+                    .clicked()
+                {
+                    if let Some(wv) = &self.webview {
+                        let _ = wv.reload();
+                    }
+                }
+                // Signed in, Google's page is only shown when asked for; this closes it again.
+                let close_page = on_page && connected;
+                let (label, tip) = if close_page {
+                    ("Close Google's page", "Back to the app's own chat screen")
+                } else {
+                    ("Full Messages page", "Show Google Messages' own page, with its chat list and menus (settings and more)")
+                };
+                if ui.add_enabled(self.webview.is_some(), ghost(label)).on_hover_text(tip).clicked() {
+                    if close_page {
+                        self.page_list_shown = false;
+                        self.web_requested = false;
+                        match self.open_google_id() {
+                            Some(id) => {
+                                self.view = View::GoogleChat(id);
+                                self.google_opened = Some(Instant::now());
+                                self.focus_compose = true;
+                            }
+                            None => self.go_home(),
+                        }
+                    } else {
+                        self.page_list_shown = true;
+                        self.show_web();
+                    }
+                }
+            });
+        });
+    }
+
+    fn chat_list(&mut self, ui: &mut egui::Ui) {
+        let rows = self.rows();
+        let messages_connected = self.messages_connected();
+        let link = self.signal.lock().link.clone();
+        let open_google = match &self.view {
+            View::Web => self.open_google_id(),
+            View::GoogleChat(id) => Some(id.clone()),
+            _ => None,
+        };
+
+        let pal = self.palette(ui.ctx());
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Chats").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.is_on(Source::Messages) {
+                    return;
+                }
+                if primary_button(ui, pal, self.webview.is_some(), "+  New chat")
+                    .on_hover_text("Start a new Google Messages chat")
+                    .clicked()
+                {
+                    self.new_google_chat();
+                }
+            });
+        });
+        ui.add_space(10.0);
+        search_field(ui, &mut self.filter);
+        ui.add_space(10.0);
+
+        // Asking before a Signal chat is deleted.
+        if let Some((key, name)) = self.confirm_delete.clone() {
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(format!("Delete the Signal chat with {name} from this computer?")).wrap());
+                    ui.label(egui::RichText::new("Your phone keeps its own copy.").small().weak());
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Delete").color(RED)).clicked() {
+                            self.confirm_delete = None;
+                            if self.view == View::SignalChat(key.clone()) {
+                                self.go_home();
+                            }
+                            self.signal.send(Command::Delete { key: key.clone() });
+                            self.notice("Deleted from this computer.");
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_delete = None;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        // How the last chat action went.
+        if let Some((text, at)) = &self.list_notice {
+            let left = Duration::from_secs(9).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.list_notice = None;
+            } else {
+                ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
+                ui.add_space(4.0);
+                ui.ctx().request_repaint_after(left);
+            }
+        }
+
+        let needle = self.filter.trim().to_lowercase();
+        let matches = |row: &Row| {
+            needle.is_empty() || row.name.to_lowercase().contains(&needle) || row.snippet.to_lowercase().contains(&needle)
+        };
+        let archived_count = rows.iter().filter(|r| r.archived).count();
+        let open_menu = std::mem::take(&mut self.open_sample_menu);
+        let mut clicked: Option<Row> = None;
+        let mut action: Option<(Row, RowAction)> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let mut shown = 0;
+            let show_archived = self.show_archived;
+            let mut first = true;
+            let mut draw = |ui: &mut egui::Ui, row: &Row| {
+                let selected = match (&self.view, row.source) {
+                    (View::SignalChat(k), Source::Signal) => *k == row.key,
+                    (View::Web | View::GoogleChat(_), Source::Messages) => open_google.as_deref() == Some(row.key.as_str()),
+                    _ => false,
+                };
+                let opens_menu = open_menu && first;
+                if opens_menu {
+                    egui::Popup::open_id(ui.ctx(), row_menu_id(row));
+                }
+                first = false;
+                // Rows out of sight only keep their space (every row is the same height).
+                let place = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), ROW_HEIGHT));
+                if !opens_menu && !ui.is_rect_visible(place) {
+                    ui.allocate_space(place.size());
+                    return;
+                }
+                let (was_clicked, act) = chat_row(ui, row, selected, pal.list);
+                if was_clicked {
+                    clicked = Some(row.clone());
+                }
+                if let Some(a) = act {
+                    action = Some((row.clone(), a));
+                }
+            };
+            for row in rows.iter().filter(|r| !r.archived && matches(r)) {
+                shown += 1;
+                draw(ui, row);
+            }
+            if archived_count > 0 {
+                ui.add_space(8.0);
+                let label = if show_archived {
+                    "Hide archived Signal chats".to_owned()
+                } else {
+                    format!("Archived Signal chats ({archived_count})")
+                };
+                let archive_label = egui::RichText::new(format!("{}  {label}", if show_archived { "▾" } else { "▸" })).size(12.5).color(ui.visuals().weak_text_color());
+                if ui.add(egui::Button::new(archive_label).frame(false)).clicked() {
+                    self.show_archived = !show_archived;
+                }
+                if show_archived {
+                    for row in rows.iter().filter(|r| r.archived && matches(r)) {
+                        shown += 1;
+                        draw(ui, row);
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            if shown == 0 && !needle.is_empty() {
+                hint(ui, "No chats match your search.");
+            }
+            if protocols::ALL.iter().all(|p| !self.is_on(p.source)) {
+                if hint_button(ui, "Every chat service is turned off.", "Open Options") {
+                    self.options_open = true;
+                }
+            }
+            if !messages_connected && self.webview_error.is_none() && self.is_on(Source::Messages) {
+                hint(ui, "Sign in to Google Messages on the right and your texts appear here.");
+            }
+            match link {
+                Link::NotLinked | Link::Failed(_) if self.is_on(Source::Signal) => {
+                    if hint_button(ui, "Signal isn't connected yet.", "Connect Signal") {
+                        self.view = View::SignalSetup;
+                        self.signal.send(Command::Open(None));
+                    }
+                }
+                Link::Requesting | Link::Scan(_) | Link::Finishing => {
+                    if hint_button(ui, "Signal is being linked.", "Show the code") {
+                        self.view = View::SignalSetup;
+                    }
+                }
+                _ => {}
+            }
+        });
+        if let Some(row) = clicked {
+            self.open_row(&row);
+        }
+        if let Some((row, act)) = action {
+            self.row_action(&row, act);
+        }
+    }
+
+    /// The three parts of a chat screen: header, messages and the message box (which grows
+    /// with what's typed, up to a few lines).
+    fn chat_areas(&self, rect: Rect, notice: Option<&str>) -> (Rect, Rect, Rect) {
+        // A long note (one that says what was tried) takes two lines.
+        let notice_h = match notice {
+            None => 0.0,
+            Some(n) if n.chars().count() > (rect.width() / 6.5) as usize => 34.0,
+            Some(_) => 18.0,
+        };
+        let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 64.0));
+        let typed_lines = self.compose.split('\n').map(|l| 1 + l.chars().count() / 70).sum::<usize>().clamp(1, 5);
+        let compose_h = 72.0
+            + (typed_lines as f32 - 1.0) * 19.0
+            + notice_h
+            + if self.reply_to.is_some() { 54.0 } else { 0.0 }
+            + if self.compose_card().is_some() { 84.0 } else { 0.0 };
+        let compose = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - compose_h), rect.max);
+        let body = Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), egui::pos2(rect.max.x, compose.min.y));
+        (header, body, compose)
+    }
+
+    /// The preview shown above the message box: the box's first link's, while it's being
+    /// fetched or once it's ready (not when it failed or was closed).
+    fn compose_card(&self) -> Option<(String, Shown)> {
+        let url = linkpreview::first_url(&self.compose)?;
+        if self.link_dismissed.as_deref() == Some(url.as_str()) {
+            return None;
+        }
+        match self.previews.get(&url)? {
+            Shown::Failed => None,
+            shown => Some((url, shown)),
+        }
+    }
+
+    /// The preview to send with a message (Signal sends it along; Google makes its own).
+    fn preview_to_send(&self, text: &str) -> Option<Arc<Card>> {
+        let url = linkpreview::first_url(text)?;
+        if self.link_dismissed.as_deref() == Some(url.as_str()) {
+            return None;
+        }
+        match self.previews.get(&url)? {
+            Shown::Ready(card, _) => Some(card),
+            _ => None,
+        }
+    }
+
+    /// Starts fetching the preview of the link in the message box once it's been left alone
+    /// for a moment (or pasted whole), so half-typed links aren't fetched.
+    fn watch_compose_link(&mut self, ctx: &egui::Context, pasted: bool) {
+        let Some(url) = linkpreview::first_url(&self.compose) else {
+            self.compose_link = None;
+            self.link_dismissed = None;
+            return;
+        };
+        if self.compose_link.as_ref().map(|(u, _)| u) != Some(&url) {
+            self.compose_link = Some((url.clone(), Instant::now()));
+        }
+        let since = self.compose_link.as_ref().map_or(Duration::ZERO, |(_, t)| t.elapsed());
+        let pause = Duration::from_millis(700);
+        if pasted || since >= pause || self.screenshot.is_some() {
+            self.previews.request(&url);
+        } else {
+            ctx.request_repaint_after(pause - since);
+        }
+    }
+
+    /// The message box: emoji button, the text and a round send button in one rounded bar.
+    /// Enter sends, Shift+Enter starts a new line. Returns the text to send.
+    fn composer(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        pal: &Palette,
+        ready: bool,
+        hint: &str,
+        notice: Option<&str>,
+    ) -> Option<String> {
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        let mut out = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink2(egui::vec2(22.0, 12.0))), |ui| {
+            if let Some(n) = notice {
+                ui.label(egui::RichText::new(n).small().color(RED));
+            }
+            // The message being replied to, above the box; × or Escape cancels the reply.
+            if let Some(r) = self.reply_to.clone() {
+                let cancel_key =
+                    !self.options_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let mut cancel = cancel_key;
+                let v = ui.visuals().clone();
+                let resp = egui::Frame::new()
+                    .fill(pal.list)
+                    .stroke(line)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin { left: 16, right: 6, top: 6, bottom: 6 })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let text_w = ui.available_width() - 34.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(text_w);
+                                ui.label(
+                                    egui::RichText::new(format!("Replying to {}", r.who))
+                                        .size(12.0)
+                                        .family(bold())
+                                        .color(pal.accent),
+                                );
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(r.text.replace('\n', " ")).size(12.5).color(v.weak_text_color()))
+                                        .truncate(),
+                                );
+                            });
+                            let x = egui::Button::new(egui::RichText::new("✕").size(13.0))
+                                .frame(false)
+                                .corner_radius(13)
+                                .min_size(egui::vec2(26.0, 26.0));
+                            if ui.add(x).on_hover_text("Cancel the reply (Esc)").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    })
+                    .response;
+                let bar = Rect::from_min_size(resp.rect.min + egui::vec2(6.0, 7.0), egui::vec2(3.0, resp.rect.height() - 14.0));
+                ui.painter().rect_filled(bar, 2.0, pal.accent);
+                if cancel {
+                    self.reply_to = None;
+                }
+                ui.add_space(6.0);
+            }
+            // The preview of the link being written; × sends the message without it.
+            if let Some((url, shown)) = self.compose_card() {
+                if compose_preview(ui, pal, &url, &shown) {
+                    self.link_dismissed = Some(url);
+                }
+                ui.add_space(6.0);
+            }
+            let id = egui::Id::unique("chat-compose");
+            let has_focus = ui.memory(|m| m.has_focus(id));
+            let enter = has_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let mut send = enter;
+            let can_send = ready && !self.compose.trim().is_empty();
+            let v = ui.visuals().clone();
+            egui::Frame::new()
+                .fill(v.extreme_bg_color)
+                .stroke(if has_focus { egui::Stroke::new(1.5, pal.accent) } else { line })
+                .corner_radius(22)
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        // Emoji picker: opens above the box and stays open for picking several.
+                        let emoji_btn = ui
+                            .add_enabled(
+                                ready,
+                                egui::Button::new(egui::RichText::new("🙂").size(19.0))
+                                    .frame(false)
+                                    .corner_radius(17)
+                                    .min_size(egui::vec2(34.0, 34.0)),
+                            )
+                            .on_hover_text("Emoji");
+                        let mut picked: Option<&str> = None;
+                        egui::Popup::menu(&emoji_btn)
+                            .id(egui::Id::unique("chat-emoji-picker"))
+                            .align(egui::RectAlign::TOP_START)
+                            .align_alternatives(&[egui::RectAlign::TOP_END])
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| picked = emoji_picker(ui));
+                        if let Some(e) = picked {
+                            insert_at_cursor(ui.ctx(), id, &mut self.compose, e);
+                        }
+                        let send_w = 34.0;
+                        let edit = egui::TextEdit::multiline(&mut self.compose)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(2, 8))
+                            .hint_text(hint)
+                            .desired_rows(1)
+                            .desired_width(ui.available_width() - send_w - ui.spacing().item_spacing.x)
+                            .interactive(ready);
+                        let resp = ui.add(edit);
+                        if self.focus_compose && ready {
+                            resp.request_focus();
+                            self.focus_compose = false;
+                        }
+                        // Right-click: cut, copy, paste and select all (Ctrl+X/C/V/A work too).
+                        if ready {
+                            let n = self.compose.chars().count();
+                            resp.context_menu(|ui| edit_menu(ui, id, n));
+                        }
+                        if send_button(ui, pal, can_send).on_hover_text("Send (Enter)").clicked() {
+                            send = true;
+                            resp.request_focus();
+                        }
+                    });
+                });
+            let pasted = has_focus && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            self.watch_compose_link(ui.ctx(), pasted);
+            if send && ready && !self.compose.trim().is_empty() {
+                out = Some(self.compose.trim().to_owned());
+                self.compose.clear();
+            }
+        });
+        out
+    }
+
+    fn signal_chat(&mut self, ui: &mut egui::Ui, key: &str) {
+        if self.reply_to.as_ref().is_some_and(|r| r.view != View::SignalChat(key.to_owned())) {
+            self.reply_to = None;
+        }
+        let rect = ui.available_rect_before_wrap();
+        let pal = self.palette(ui.ctx());
+        let (name, group, messages, notice, ready, loaded) = {
+            let s = self.signal.lock();
+            let chat = s.chats.iter().find(|c| c.key == key);
+            (
+                chat.map(|c| c.name.clone()).unwrap_or_else(|| "Signal chat".to_owned()),
+                chat.is_some_and(|c| c.group),
+                if s.open.as_deref() == Some(key) { s.messages.clone() } else { Vec::new() },
+                s.notice.clone(),
+                s.link == Link::Ready,
+                s.open.as_deref() == Some(key),
+            )
+        };
+        let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
+        let what = match (group, ready) {
+            (true, true) => "Signal group · end-to-end encrypted",
+            (false, true) => "Signal · end-to-end encrypted",
+            (true, false) => "Signal group · not connected",
+            (false, false) => "Signal · not connected",
+        };
+        chat_header(ui, header, pal, &name, group, Source::Signal, what, None);
+
+        // Messages, newest at the bottom.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .id_salt(("signal-messages", key))
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    if messages.is_empty() {
+                        let text = if !loaded {
+                            "Loading…"
+                        } else {
+                            "No messages here yet. This app shows Signal messages from after it was linked; older ones stay on your phone."
+                        };
+                        hint(ui, text);
+                    }
+                    let now = chrono::Local::now();
+                    let previews = self.previews.clone();
+                    for m in &messages {
+                        let time = combined::time_label(m.time_ms as i64, now);
+                        let place = egui::Id::unique(("s-bubble", m.time_ms, &m.author, &m.text, m.reactions.len(), &time));
+                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, ready, ready, &previews)) {
+                            Some(BubbleAction::React(emoji)) => {
+                                // Picking the reaction already chosen takes it back, as in Signal.
+                                let remove = m.mine.as_deref() == Some(emoji.as_str());
+                                self.signal.send(Command::React {
+                                    key: key.to_owned(),
+                                    author: m.author.clone(),
+                                    target_ms: m.time_ms,
+                                    emoji,
+                                    remove,
+                                });
+                            }
+                            Some(BubbleAction::Reply) => {
+                                let who = if m.outgoing {
+                                    "You".to_owned()
+                                } else if !m.sender.is_empty() {
+                                    m.sender.clone()
+                                } else {
+                                    name.clone()
+                                };
+                                self.reply_to = Some(Reply {
+                                    view: View::SignalChat(key.to_owned()),
+                                    who,
+                                    text: m.text.clone(),
+                                    target_ms: m.time_ms,
+                                    author: m.author.clone(),
+                                    key: String::new(),
+                                    from_end: 0,
+                                });
+                                self.focus_compose = true;
+                            }
+                            None => {}
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+        let hint_text = if ready { "Write a Signal message" } else { "Signal isn't connected" };
+        if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
+            let quote = self.reply_to.take().map(|r| QuoteRef { target_ms: r.target_ms, author: r.author, text: r.text });
+            let preview = self.preview_to_send(&text);
+            self.signal.send(Command::Send { key: key.to_owned(), text, quote, preview });
+        }
+    }
+
+    /// A Google Messages chat in the same chat screen as Signal's. The page (out of sight)
+    /// reports the open conversation's messages, and texts are sent through its own box.
+    fn google_chat(&mut self, ui: &mut egui::Ui, id: &str) {
+        if self.reply_to.as_ref().is_some_and(|r| r.view != View::GoogleChat(id.to_owned())) {
+            self.reply_to = None;
+        }
+        let rect = ui.available_rect_before_wrap();
+        let pal = self.palette(ui.ctx());
+        let connected = self.messages_connected();
+        let page_id = self.open_google_id();
+        let (name, conv) = {
+            let s = self.shared.lock().unwrap();
+            let name = s.google_chats.iter().find(|c| c.id == id).map(|c| c.name.clone());
+            let conv = s
+                .google_conv
+                .as_ref()
+                .map(|(c, _)| c.clone())
+                .filter(|c| c.id == id && (self.sample_google || page_id.as_deref() == Some(id)));
+            (name.unwrap_or_else(|| "Text messages".to_owned()), conv)
+        };
+        let readable = conv.as_ref().is_some_and(|c| c.found);
+        let ready = connected && readable;
+        let group = conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.outgoing && !i.sender.is_empty()));
+
+        // A text handed to the page shows as "Sending…" until the page lists it.
+        if let (Some((text, at)), Some(c)) = (&self.google_sending, &conv) {
+            let listed = c.items.iter().rev().take(6).any(|i| i.outgoing && i.text.trim() == text.trim());
+            if listed || at.elapsed() > Duration::from_secs(30) {
+                self.google_sending = None;
+            }
+        }
+        let notice = self.google_notice.clone();
+        let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
+        let what = if group { "Google Messages group · SMS/RCS" } else { "Google Messages · SMS/RCS" };
+        let mut open_page = chat_header(ui, header, pal, &name, group, Source::Messages, what, Some("Open in Google's page"));
+        let previews = self.previews.clone();
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .id_salt(("google-messages", id))
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    let waiting = if self.google_unreadable.as_deref() == Some(id) {
+                        "This chat couldn't be read here. Use \"Open in Google's page\" above to see it."
+                    } else {
+                        "Loading…"
+                    };
+                    let Some(c) = &conv else {
+                        hint(ui, waiting);
+                        return;
+                    };
+                    if c.items.is_empty() {
+                        hint(ui, if c.found { "No messages here yet." } else { waiting });
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            let more = egui::Button::new(egui::RichText::new("Load earlier messages").size(12.0).color(pal.accent))
+                                .frame(false);
+                            if ui.add(more).clicked() {
+                                if let Some(wv) = &self.webview {
+                                    let _ = wv.evaluate_script("window.__smsDeskOlder&&window.__smsDeskOlder()");
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    for (i, it) in c.items.iter().enumerate() {
+                        if it.divider {
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| ui.label(egui::RichText::new(&it.text).size(11.5).weak()));
+                            ui.add_space(6.0);
+                            continue;
+                        }
+                        let mut text = it.text.clone();
+                        if !it.media.is_empty() {
+                            let icon = match it.media.as_str() {
+                                "Photo" => "📷",
+                                "Video" => "🎬",
+                                "Voice message" => "🎤",
+                                _ => "📎",
+                            };
+                            let label = format!("{icon} {}", it.media);
+                            text = if text.is_empty() { label } else { format!("{label}\n{text}") };
+                        }
+                        let quote = (!it.quote.is_empty()).then(|| split_quote(&it.quote));
+                        let m = signal::Message {
+                            text,
+                            outgoing: it.outgoing,
+                            sender: if it.outgoing { String::new() } else { it.sender.clone() },
+                            time_ms: i as u64,
+                            quote,
+                            ..Default::default()
+                        };
+                        // Google's reactions aren't offered here, but replies are.
+                        let place = egui::Id::unique(("g-bubble", id, i, &it.key, &m.text, &it.quote, &it.time, &it.sender));
+                        if let Some(BubbleAction::Reply) = culled(ui, place, |ui| bubble(ui, &m, pal, &it.time, false, ready, &previews)) {
+                            let who = if it.outgoing {
+                                "You".to_owned()
+                            } else if !it.sender.is_empty() {
+                                it.sender.clone()
+                            } else {
+                                name.clone()
+                            };
+                            self.reply_to = Some(Reply {
+                                view: View::GoogleChat(id.to_owned()),
+                                who,
+                                text: m.text.clone(),
+                                target_ms: 0,
+                                author: String::new(),
+                                key: it.key.clone(),
+                                from_end: c.items[i + 1..].iter().filter(|x| !x.divider).count(),
+                            });
+                            self.focus_compose = true;
+                        }
+                        if !it.media.is_empty() {
+                            // Pictures and files are shown by Google's own page.
+                            let layout = if it.outgoing {
+                                egui::Layout::right_to_left(egui::Align::Min)
+                            } else {
+                                egui::Layout::left_to_right(egui::Align::Min)
+                            };
+                            ui.with_layout(layout, |ui| {
+                                ui.add_space(8.0);
+                                let b = egui::Button::new(egui::RichText::new("View in Google's page").size(11.5).color(pal.accent))
+                                    .frame(false);
+                                if ui.add(b).clicked() {
+                                    open_page = true;
+                                }
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some((text, _)) = &self.google_sending {
+                        let m = signal::Message { text: text.clone(), outgoing: true, time_ms: u64::MAX, ..Default::default() };
+                        bubble(ui, &m, pal, "Sending…", false, false, &previews);
+                    }
+                });
+        });
+
+        let hint_text = if !connected {
+            "Google Messages isn't connected"
+        } else if !readable {
+            "Opening the chat…"
+        } else {
+            "Write a text message"
+        };
+        let ready = ready && self.google_sending.is_none();
+        if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
+            if let Some(wv) = &self.webview {
+                let reply = self.reply_to.take();
+                self.google_replying = reply.is_some();
+                // The old way (page script events), kept for when real typing can't be used.
+                let plain = format!("window.__smsDeskSend&&window.__smsDeskSend({},{})", js_string(id), js_string(&text));
+                let old = match &reply {
+                    // A reply goes through the page's own Reply on that message.
+                    Some(r) => format!(
+                        "window.__smsDeskReply&&window.__smsDeskReply({},{},{},{},{})",
+                        js_string(id),
+                        js_string(&r.key),
+                        r.from_end,
+                        js_string(&r.text),
+                        js_string(&text)
+                    ),
+                    None => plain.clone(),
+                };
+                {
+                    let mut s = self.shared.lock().unwrap();
+                    s.send_result = None;
+                    s.send_fallback = None;
+                }
+                self.google_fallback = Some((old, plain));
+                // Real typing, through the browser's own input.
+                use wry::WebViewExtWindows;
+                let shared = self.shared.clone();
+                let ctx = ui.ctx().clone();
+                let to = reply.map(|r| cdp::ReplyTo { key: r.key, from_end: r.from_end, snippet: r.text });
+                cdp::google_send(wv.webview(), id.to_owned(), text.clone(), to, move |outcome| {
+                    if let Ok(mut s) = shared.lock() {
+                        match outcome {
+                            cdp::Outcome::Done(ok, why) => s.send_result = Some((ok, why.chars().take(300).collect())),
+                            cdp::Outcome::Fallback { reply_opened } => s.send_fallback = Some(reply_opened),
+                        }
+                    }
+                    ctx.request_repaint();
+                });
+                self.google_sending = Some((text, Instant::now()));
+                self.google_notice = None;
+            }
+        }
+        if open_page {
+            self.show_web();
+        }
+    }
+
+    /// Signed in, before a chat is picked.
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette(ui.ctx());
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.28).max(20.0));
+            draw_logo(ui, 56.0);
+            ui.add_space(16.0);
+            let on: Vec<&str> = protocols::ALL.iter().filter(|p| self.is_on(p.source)).map(|p| p.name).collect();
+            if on.is_empty() {
+                ui.label(egui::RichText::new("No chat services are on").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Turn one on in Options to see its chats here.").weak());
+                ui.add_space(18.0);
+                if primary_button(ui, pal, true, "⚙  Open Options").clicked() {
+                    self.options_open = true;
+                }
+                return;
+            }
+            ui.label(egui::RichText::new("Pick a chat").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
+            ui.add_space(6.0);
+            let names = match on.as_slice() {
+                [one] => format!("Your {one} chats are"),
+                [rest @ .., last] => format!("Your {} and {last} chats are", rest.join(", ")),
+                [] => String::new(),
+            };
+            ui.label(egui::RichText::new(format!("{names} in the list on the left.")).weak());
+            ui.add_space(18.0);
+            if self.is_on(Source::Messages)
+                && primary_button(ui, pal, self.webview.is_some(), "+  New text message").clicked()
+            {
+                self.new_google_chat();
+            }
+        });
+    }
+
+    /// Options: turn each chat service on or off, or start one over.
+    fn options_dialog(&mut self, ctx: &egui::Context) {
+        let pal = self.palette(ctx);
+        let mut close = false;
+        let mut changes: Vec<(Source, bool)> = Vec::new();
+        let mut reset: Option<Source> = None;
+        let modal = egui::Modal::new(egui::Id::unique("options-dialog"))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(egui::Stroke::new(1.0, theme::line(pal)))
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                let blue = ui.visuals().hyperlink_color;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Options").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let x = egui::Button::new(egui::RichText::new("✕").size(14.0))
+                            .frame(false)
+                            .corner_radius(14)
+                            .min_size(egui::vec2(28.0, 28.0));
+                        if ui.add(x).on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("Chat services").size(13.0).weak());
+                ui.add_space(12.0);
+                for p in protocols::ALL {
+                    let mut on = self.is_on(p.source);
+                    let (color, status) = self.status(p.source, blue);
+                    egui::Frame::new()
+                        .fill(pal.list)
+                        .stroke(egui::Stroke::new(1.0, theme::line(pal)))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::hover());
+                                draw_badge(ui.painter(), r.center(), 15.0, p.source);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        egui::RichText::new(p.name).family(bold()).size(15.0).color(ui.visuals().strong_text_color()),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
+                                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                                        ui.label(egui::RichText::new(capitalize(&status)).size(12.0).weak());
+                                    });
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if toggle(ui, &mut on, pal)
+                                        .on_hover_text(if on { "On: click to turn off" } else { "Off: click to turn on" })
+                                        .changed()
+                                    {
+                                        changes.push((p.source, on));
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(egui::RichText::new(p.about).size(12.5).weak()).wrap());
+                            ui.add_space(8.0);
+                            if self.confirm_reset == Some(p.source) {
+                                egui::Frame::new()
+                                    .fill(RED.gamma_multiply(0.08))
+                                    .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.5)))
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(egui::RichText::new(format!("Start {} over?", p.name)).family(bold()).size(13.5));
+                                        ui.add_space(2.0);
+                                        ui.add(egui::Label::new(egui::RichText::new(p.reset_detail).size(12.5)).wrap());
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            let go = egui::Button::new(egui::RichText::new("Start over").color(Color32::WHITE))
+                                                .fill(RED)
+                                                .corner_radius(14)
+                                                .min_size(egui::vec2(0.0, 28.0));
+                                            if ui.add(go).clicked() {
+                                                reset = Some(p.source);
+                                            }
+                                            if ui.add(egui::Button::new("Cancel").corner_radius(14).min_size(egui::vec2(0.0, 28.0))).clicked() {
+                                                self.confirm_reset = None;
+                                            }
+                                        });
+                                    });
+                            } else {
+                                let b = egui::Button::new(egui::RichText::new("Start over…").size(12.5).color(if on {
+                                    RED
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                }))
+                                .corner_radius(14)
+                                .min_size(egui::vec2(0.0, 26.0));
+                                let tip = if on {
+                                    "Forget this service's sign-in or link and set it up again"
+                                } else {
+                                    "Turn it on first to start it over"
+                                };
+                                if ui.add_enabled(on, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                                    self.confirm_reset = Some(p.source);
+                                }
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "A service that's off is stopped and hidden with all its chats. Its sign-in and pairing stay \
+                             on this computer, so turning it back on carries on where you left off.",
+                        )
+                        .size(12.0)
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, pal, true, "Done").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        for (source, on) in changes {
+            if !on && self.confirm_reset == Some(source) {
+                self.confirm_reset = None;
+            }
+            self.set_protocol(source, on);
+        }
+        if let Some(source) = reset {
+            self.confirm_reset = None;
+            self.options_open = false;
+            if self.screenshot.is_none() {
+                self.reset_protocol(source);
+            }
+            return;
+        }
+        if close || modal.should_close() {
+            self.options_open = false;
+            self.confirm_reset = None;
+        }
+    }
+
+    fn signal_setup(&mut self, ui: &mut egui::Ui) {
+        let link = self.signal.lock().link.clone();
+        let chats = self.signal.lock().chats.len();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).min(70.0));
+            let (r, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), Sense::hover());
+            draw_badge(ui.painter(), r.center(), 22.0, Source::Signal);
+            ui.add_space(10.0);
+            match &link {
+                Link::Starting => {
+                    ui.heading("Starting Signal…");
+                }
+                Link::NotLinked | Link::Failed(_) => {
+                    ui.heading("Connect Signal");
+                    ui.add_space(6.0);
+                    ui.label("This computer becomes a linked device of the Signal app on your phone,");
+                    ui.label("the same way Signal Desktop works. Messages stay end-to-end encrypted.");
+                    ui.add_space(14.0);
+                    if ui.add(egui::Button::new("Show the linking code").min_size(egui::vec2(200.0, 34.0))).clicked() {
+                        self.signal.send(Command::Link);
+                    }
+                    if let Link::Failed(e) = &link {
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new(e).color(RED));
+                    }
+                }
+                Link::Requesting => {
+                    ui.heading("Getting a linking code from Signal…");
+                    ui.add_space(10.0);
+                    ui.spinner();
+                }
+                Link::Scan(url) => {
+                    ui.heading("Scan this code with your phone");
+                    ui.add_space(8.0);
+                    ui.label("1. Open Signal on your phone.");
+                    ui.label("2. Go to Settings, then Linked devices.");
+                    ui.label("3. Tap Link new device and point the camera at this code.");
+                    ui.add_space(12.0);
+                    if let Some(tex) = self.qr_texture(ui.ctx(), url) {
+                        let side = ui.available_height().clamp(160.0, 300.0);
+                        ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(side, side)));
+                    } else {
+                        ui.label("The code couldn't be drawn.");
+                    }
+                }
+                Link::Finishing => {
+                    ui.heading("Linked. Finishing setup…");
+                    ui.add_space(6.0);
+                    ui.label("Keep Signal open on your phone for a moment.");
+                    ui.add_space(10.0);
+                    ui.spinner();
+                }
+                Link::Ready => {
+                    ui.heading("Signal is connected");
+                    ui.add_space(6.0);
+                    if chats == 0 {
+                        ui.label("Your Signal chats appear in the list as new messages arrive.");
+                        ui.label("Older messages from before linking stay on your phone.");
+                    } else {
+                        ui.label("Your Signal chats are in the list on the left, marked with the S badge.");
+                    }
+                    ui.add_space(30.0);
+                    ui.checkbox(&mut self.confirm_unlink, "I want to disconnect Signal from this computer");
+                    ui.add_space(6.0);
+                    if ui.add_enabled(self.confirm_unlink, egui::Button::new("Disconnect Signal")).clicked() {
+                        self.confirm_unlink = false;
+                        self.signal.send(Command::Unlink);
+                    }
+                }
+                Link::Off => {
+                    ui.heading("Signal is off while the app takes a check picture");
+                }
+                Link::Disabled => {
+                    ui.heading("Signal is turned off");
+                    ui.add_space(6.0);
+                    ui.label("Turn it back on in Options; it stays linked to your phone.");
+                }
+            }
+        });
+    }
+
+    fn qr_texture(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+        if let Some((u, tex)) = &self.qr {
+            if u == url {
+                return Some(tex.clone());
+            }
+        }
+        let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+        let n = code.width();
+        let quiet = 4;
+        let side = n + quiet * 2;
+        let colors = code.to_colors();
+        let mut pixels = vec![Color32::WHITE; side * side];
+        for y in 0..n {
+            for x in 0..n {
+                if colors[y * n + x] == qrcode::Color::Dark {
+                    pixels[(y + quiet) * side + x + quiet] = Color32::BLACK;
+                }
+            }
+        }
+        let image = egui::ColorImage::new([side, side], pixels);
+        let tex = ctx.load_texture("signal-link-qr", image, egui::TextureOptions::NEAREST);
+        self.qr = Some((url.to_owned(), tex.clone()));
+        Some(tex)
+    }
+
+    fn error_page(&self, ui: &mut egui::Ui, err: &str) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.25);
+            draw_logo(ui, 56.0);
+            ui.add_space(12.0);
+            ui.heading("The Windows web engine couldn't start");
+            ui.add_space(6.0);
+            ui.label("Google Messages uses Microsoft Edge WebView2, which comes with Windows 10 and 11.");
+            ui.label("If it's missing, install the free WebView2 Runtime from Microsoft, then reopen the app.");
+            ui.add_space(10.0);
+            if ui.button("Get the WebView2 Runtime").clicked() {
+                shell::open_in_browser("https://developer.microsoft.com/microsoft-edge/webview2/");
+            }
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(err).small().weak());
+        });
+    }
+
+    /// Whether the page may be shown: its own chat list is hidden (or it has none), the person
+    /// asked for the full page, or the wait ran out.
+    fn page_ready(&self, ctx: &egui::Context) -> bool {
+        let s = self.shared.lock().unwrap();
+        if s.list_ready || self.page_list_shown {
+            return true;
+        }
+        match s.load_started.map(|t| t.elapsed()) {
+            Some(waited) if waited < LIST_READY_WAIT => {
+                ctx.request_repaint_after(LIST_READY_WAIT - waited);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Hide the page's own conversation list, since the app's list on the left already has it.
+    /// "Full Messages page" shows it again until a chat is picked from the app's list.
+    fn sync_page_list(&mut self) {
+        let loads = self.shared.lock().unwrap().loads;
+        let hide = !self.page_list_shown;
+        if self.hide_sent != Some((hide, loads)) {
+            if let Some(wv) = &self.webview {
+                let _ = wv.evaluate_script(&format!("window.__smsDeskHideList&&window.__smsDeskHideList({hide})"));
+                self.hide_sent = Some((hide, loads));
+            }
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        // Google Messages changes pages without a full reload (e.g. after pairing), so read
+        // the live address each time the window redraws (title changes trigger a redraw).
+        if let Some(Ok(live)) = self.webview.as_ref().map(|wv| wv.url()) {
+            if !live.is_empty() {
+                self.shared.lock().unwrap().url = live;
+            }
+        }
+        // Returning to the window: put the cursor straight back where it was.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused && self.screenshot.is_none() {
+            match &self.view {
+                View::Web => {
+                    if let Some(wv) = &self.webview {
+                        let _ = wv.focus();
+                    }
+                }
+                // Windows hands focus back to the last focused child (the hidden page);
+                // take it back for the app.
+                View::SignalChat(_) | View::SignalSetup | View::GoogleChat(_) | View::Home => {
+                    if let Some(wv) = &self.webview {
+                        let _ = wv.focus_parent();
+                    }
+                    self.focus_compose = matches!(self.view, View::SignalChat(_) | View::GoogleChat(_));
+                }
+            }
+        }
+        self.was_focused = focused;
+
+        // Only services that are on count towards the title and the taskbar flash.
+        let page_title = self.shared.lock().unwrap().page_title.clone();
+        let (sig_unread, incoming): (u32, u64) = if self.is_on(Source::Signal) {
+            let s = self.signal.lock();
+            (s.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum(), s.incoming)
+        } else {
+            (0, 0)
+        };
+        let google_unread = if self.is_on(Source::Messages) { parse_unread(&page_title) } else { 0 };
+        let unread = google_unread + sig_unread;
+        // A restarted Signal counts from zero again.
+        if incoming < self.signal_incoming {
+            self.signal_incoming = incoming;
+        }
+        let new_signal = incoming > self.signal_incoming;
+        self.signal_incoming = incoming;
+        if (google_unread > self.unread || new_signal) && !focused && self.screenshot.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        self.unread = google_unread;
+        let title = if unread > 0 { format!("({unread}) {APP_NAME}") } else { APP_NAME.to_owned() };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
+    fn handle_screenshot(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(path) = self.screenshot.clone() else { return };
+        self.frames += 1;
+        ctx.request_repaint();
+        let settled = {
+            let s = self.shared.lock().unwrap();
+            s.loaded_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(2500))
+        };
+        let timed_out = self.started.elapsed() >= Duration::from_secs(20);
+        let no_web = self.webview_error.is_some();
+        let native_view = self.view != View::Web && self.frames >= 120;
+        let ready = if self.link_check {
+            let link = self.signal.lock().link.clone();
+            // The code screen needs a frame or two after the code arrives.
+            let done = matches!(link, Link::Scan(_) | Link::Failed(_));
+            if done && self.qr.is_none() && matches!(link, Link::Scan(_)) {
+                false
+            } else {
+                done || self.started.elapsed() >= Duration::from_secs(30)
+            }
+        } else {
+            settled || timed_out || no_web || native_view
+        };
+        if self.frames >= 120 && ready {
+            if let Ok(s) = self.shared.lock() {
+                eprintln!(
+                    "status at capture: connected={} reports={} chats={} url={}",
+                    s.connected,
+                    s.reports,
+                    s.google_chats.len(),
+                    s.url
+                );
+            }
+            match self.signal.lock().link.clone() {
+                // Only the kind of address, never the code itself.
+                Link::Scan(url) => eprintln!("signal at capture: Scan({}:…)", url.split(':').next().unwrap_or("")),
+                other => eprintln!("signal at capture: {other:?}"),
+            }
+            let code = match capture::save_window_png(frame, &path) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("screenshot failed: {e}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
+    }
+}
+
+impl eframe::App for DeskApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let pal = self.palette(&ctx);
+        let (bar_fill, list_fill) = (pal.bar, pal.list);
+
+        // A click anywhere egui draws (the list, the bar, a Signal chat) means typing should go
+        // to the app, not the web page: Windows otherwise keeps keyboard focus in the page's
+        // own child window, even while it's hidden. (Clicks inside the page never reach egui.)
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(wv) = &self.webview {
+                let _ = wv.focus_parent();
+            }
+        }
+
+        // A Signal being turned off, back on or started over; screens of services that are off.
+        self.poll_signal();
+        self.fix_view();
+
+        // How a chat-menu action on the Google page went.
+        let result = self.shared.lock().unwrap().action_result.take();
+        if let Some((ok, _act, text)) = result {
+            if ok {
+                self.notice(format!("Google Messages: {text}."));
+            } else {
+                // Don't leave the person stuck: show Google's own list so its menu can be used.
+                self.page_list_shown = true;
+                self.show_web();
+                self.notice(format!(
+                    "That couldn't be done from here ({text}). Google's own chat list is showing now; use its menu for this chat."
+                ));
+            }
+        }
+
+        // Real typing couldn't be used: send it the old way (whose result comes back as usual).
+        let fallback = self.shared.lock().unwrap().send_fallback.take();
+        if let (Some(reply_opened), Some((old, plain))) = (fallback, self.google_fallback.take()) {
+            if let Some(wv) = &self.webview {
+                let _ = wv.evaluate_script(if reply_opened { &plain } else { &old });
+            }
+        }
+
+        // How sending through Google's page went. On failure the text goes back in the box.
+        let sent = self.shared.lock().unwrap().send_result.take();
+        if sent.is_some() {
+            self.google_fallback = None;
+        }
+        if let Some((ok, why)) = sent {
+            if !ok {
+                if let Some((text, _)) = self.google_sending.take() {
+                    if self.compose.trim().is_empty() {
+                        self.compose = text;
+                    }
+                }
+                self.google_notice = Some(if why == "noreply" {
+                    "Google Messages offers Reply only in RCS chats, so it wasn't sent. Your text is back in the box; \
+                     send it again to send it without the quote."
+                        .to_owned()
+                } else if let Some(seen) = why.strip_prefix("replymissing:") {
+                    // An RCS chat whose Reply control wasn't found on the page.
+                    format!(
+                        "Google's Reply for that message wasn't found, so it wasn't sent (buttons seen: {seen}). \
+                         Your text is back in the box; send it again to send it without the quote."
+                    )
+                } else {
+                    let why = if why.is_empty() { "no reason given".to_owned() } else { why };
+                    let what = if self.google_replying { "the reply" } else { "it" };
+                    format!("Couldn't send {what} through Google Messages ({why}). Your text is back in the box.")
+                });
+            }
+            self.google_replying = false;
+        }
+
+        // Signed in: the app's own screens take over from Google's page, unless the page was
+        // asked for. Signed out (or not yet): Google's page shows, for signing in.
+        // The page's address says "signed in" before its status report does, so going by it
+        // too keeps Google's page from flashing up on a signed-in start.
+        let connected = self.messages_connected() || crate::page_looks_connected(&self.shared.lock().unwrap().url);
+        let (loaded_once, loading) = {
+            let s = self.shared.lock().unwrap();
+            (s.loaded_once, s.loading)
+        };
+        if self.view == View::Web && connected && !self.web_requested && !self.page_list_shown && self.screenshot.is_none() {
+            self.view = View::Home;
+        }
+        if matches!(self.view, View::Home | View::GoogleChat(_))
+            && !connected
+            && loaded_once
+            && !loading
+            && !self.sample_google
+            && self.is_on(Source::Messages)
+        {
+            self.view = View::Web;
+        }
+        // A chat the app can't read: show it on Google's own page instead of an empty screen.
+        if let View::GoogleChat(id) = &self.view {
+            let readable = self
+                .shared
+                .lock()
+                .unwrap()
+                .google_conv
+                .as_ref()
+                .is_some_and(|(c, _)| &c.id == id && c.found);
+            let waited = self.google_opened.is_some_and(|t| t.elapsed() > Duration::from_secs(8));
+            let gave_up = self.google_unreadable.as_deref() == Some(id.as_str());
+            if readable {
+                if gave_up {
+                    self.google_unreadable = None;
+                }
+            } else if waited && !gave_up && !self.sample_google {
+                // Only once per chat: coming back from the page shows a note instead.
+                self.google_unreadable = Some(id.clone());
+                self.show_web();
+                self.notice("This chat couldn't be read here, so Google's page is showing it.".to_owned());
+            } else if !gave_up && !self.sample_google {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        // A linked Signal that was being set up: back to the chats.
+        if self.view == View::SignalSetup && self.signal.lock().link == Link::Ready && self.qr.is_some() {
+            self.qr = None;
+        }
+
+        // The window's backdrop is the bar's colour; the chat list and the main area sit on it
+        // as two rounded cards with a gap all around, so the sections have room to breathe.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, bar_fill);
+        let line = egui::Stroke::new(1.0, theme::line(pal));
+
+        egui::Panel::top("bar")
+            .exact_size(BAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(GAP as i8 + 6, 8)))
+            .show(ui, |ui| self.top_bar(ui));
+
+        egui::Panel::left("chats")
+            .resizable(true)
+            .show_separator_line(false)
+            .default_size(330.0)
+            .size_range(250.0..=540.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(list_fill)
+                    .stroke(line)
+                    .corner_radius(CARD_RADIUS)
+                    .outer_margin(egui::Margin { left: GAP as i8, right: (GAP / 2.0) as i8, top: 0, bottom: GAP as i8 })
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .show(ui, |ui| {
+                egui::Panel::bottom("theme-bar")
+                    .resizable(false)
+                    .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(0, 6)))
+                    .show(ui, |ui| self.theme_picker(ui));
+                self.chat_list(ui)
+            });
+
+        let outer = ui.available_rect_before_wrap();
+        let rect = Rect::from_min_max(
+            outer.min + egui::vec2(GAP / 2.0, 0.0),
+            outer.max - egui::vec2(GAP, GAP),
+        );
+        ui.painter().rect(rect, CARD_RADIUS, pal.panel, line, egui::StrokeKind::Outside);
+        let ppp = ctx.pixels_per_point();
+        let px = [
+            (rect.min.x * ppp).round() as i32,
+            (rect.min.y * ppp).round() as i32,
+            ((rect.width() * ppp).round() as i32).max(1),
+            ((rect.height() * ppp).round() as i32).max(1),
+        ];
+        let bounds = wry::Rect {
+            position: PhysicalPosition::new(px[0], px[1]).into(),
+            size: PhysicalSize::new(px[2] as u32, px[3] as u32).into(),
+        };
+
+        if self.webview.is_none() && self.webview_error.is_none() && self.is_on(Source::Messages) {
+            self.create_webview(frame, &ctx, bounds);
+            self.last_bounds = Some(px);
+        }
+        let resized = self.last_bounds != Some(px);
+        if resized && !matches!(self.view, View::GoogleChat(_)) {
+            if let Some(wv) = &self.webview {
+                let _ = wv.set_bounds(bounds);
+            }
+        }
+        self.last_bounds = Some(px);
+        // Where the page goes: in the main area when it's what's showing, out of sight (but
+        // still running, so its open chat keeps being read and stays marked read) behind a
+        // Google chat drawn by the app, and hidden otherwise. (The page is a window of its own
+        // that would cover the Options dialog, so it steps aside while that's open.)
+        let mode: u8 = match self.view {
+            View::Web if self.page_ready(&ctx) && !self.options_open => 1,
+            View::GoogleChat(_) => 2,
+            _ => 0,
+        };
+        if let Some(wv) = &self.webview {
+            if mode == 2 {
+                // Off the window's left edge, the same size, so the page lays out as normal.
+                let off = wry::Rect {
+                    position: PhysicalPosition::new(-(px[2] + 200), px[1]).into(),
+                    size: PhysicalSize::new(px[2] as u32, px[3] as u32).into(),
+                };
+                if self.web_mode != 2 || resized {
+                    let _ = wv.set_bounds(off);
+                }
+            } else if self.web_mode == 2 {
+                let _ = wv.set_bounds(bounds);
+            }
+            if mode != self.web_mode {
+                if self.web_mode == 1 {
+                    // Take the keyboard away from the page before it leaves.
+                    let _ = wv.focus_parent();
+                }
+                let _ = wv.set_visible(mode != 0);
+                if mode == 1 && self.screenshot.is_none() {
+                    let _ = wv.focus();
+                }
+            }
+        }
+        self.web_mode = mode;
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.view.clone() {
+            View::Web => {
+                if let Some(err) = self.webview_error.clone() {
+                    self.error_page(ui, &err);
+                } else {
+                    // Shown only for the moment before the web engine paints over it.
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new("Opening Messages…").weak());
+                    });
+                }
+            }
+            View::SignalChat(key) => self.signal_chat(ui, &key),
+            View::SignalSetup => self.signal_setup(ui),
+            View::GoogleChat(id) => self.google_chat(ui, &id),
+            View::Home => self.home(ui),
+        });
+        if self.options_open {
+            self.options_dialog(&ctx);
+        }
+
+        self.sync_page_list();
+        self.sync_web_theme(&ctx);
+        self.update_title(&ctx);
+        self.handle_screenshot(&ctx, frame);
+    }
+}
+
+fn row_menu_id(row: &Row) -> egui::Id {
+    let tag = if row.source == Source::Messages { "m" } else { "s" };
+    egui::Id::unique(("row-menu", tag, row.key.as_str()))
+}
+
+/// What a Google menu entry is called, for the note while it runs.
+fn google_action_words(act: &str) -> &'static str {
+    match act {
+        "archive" => "Archiving in Google Messages",
+        "block" => "Opening Block & report in Google Messages",
+        "trash" => "Opening Move to trash in Google Messages",
+        "mute" => "Changing mute in Google Messages",
+        "unread" => "Marking as unread in Google Messages",
+        "read" => "Marking as read in Google Messages",
+        _ => "Working",
+    }
+}
+
+/// A chat's options menu (the ⋮ button and right-click show the same one).
+fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
+    ui.set_min_width(180.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    let mut act = None;
+    let mut item = |ui: &mut egui::Ui, label: &str, a: RowAction| {
+        if ui.button(label).clicked() {
+            act = Some(a);
+        }
+    };
+    match row.source {
+        Source::Messages => {
+            item(ui, "Archive", RowAction::Google("archive"));
+            item(ui, "Block & report", RowAction::Google("block"));
+            item(ui, "Move to trash", RowAction::Google("trash"));
+            item(ui, "Mute", RowAction::Google("mute"));
+            if row.unread > 0 {
+                item(ui, "Mark as read", RowAction::Google("read"));
+            } else {
+                item(ui, "Mark as unread", RowAction::Google("unread"));
+            }
+        }
+        Source::Signal => {
+            item(ui, "Delete", RowAction::SignalDelete);
+            item(ui, if row.archived { "Unarchive" } else { "Archive" }, RowAction::SignalArchive(!row.archived));
+            item(ui, if row.muted { "Unmute" } else { "Mute" }, RowAction::SignalMute(!row.muted));
+            if row.unread > 0 {
+                item(ui, "Mark as read", RowAction::SignalUnread(false));
+            } else {
+                item(ui, "Mark as unread", RowAction::SignalUnread(true));
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Signal changes apply on this computer only").small().weak());
+        }
+    }
+    act
+}
+
+/// One row of the chat list: protocol badge, name, time, last message, unread count, and a
+/// ⋮ button (or right-click) for the chat's options. Returns (row clicked, menu choice).
+fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, list_bg: Color32) -> (bool, Option<RowAction>) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::hover());
+    let tag = if row.source == Source::Messages { "m" } else { "s" };
+    let resp = ui.interact(rect, egui::Id::unique(("row", tag, row.key.as_str())), Sense::click());
+    // The options button sits on top of the row's top-right corner.
+    let dots_rect = Rect::from_min_size(egui::pos2(rect.max.x - 30.0, rect.min.y + 8.0), egui::vec2(24.0, 22.0));
+    let dots = ui.interact(dots_rect, egui::Id::unique(("row-dots", tag, row.key.as_str())), Sense::click());
+    let menu_id = row_menu_id(row);
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+
+    let visuals = ui.visuals().clone();
+    let p = ui.painter_at(rect);
+    let hovered = ui.rect_contains_pointer(rect);
+    // The badge's ring takes the colour behind the row, so it looks cut out of the picture.
+    let mut ring = list_bg;
+    if selected {
+        let fill = visuals.selection.bg_fill;
+        p.rect_filled(rect, 10.0, fill);
+        ring = fill;
+    } else if hovered || menu_open {
+        p.rect_filled(rect, 10.0, visuals.widgets.hovered.weak_bg_fill);
+        ring = visuals.widgets.hovered.weak_bg_fill;
+    }
+    let text = visuals.text_color();
+    let weak = visuals.weak_text_color();
+    let strong = visuals.strong_text_color();
+    let accent = visuals.hyperlink_color;
+
+    // ⋮ drawn as three dots (no font needed), only while the row is pointed at or selected.
+    if dots.hovered() || menu_open {
+        p.rect_filled(dots_rect, 6.0, visuals.widgets.active.weak_bg_fill);
+    }
+    let show_dots = dots.hovered() || menu_open || hovered || selected;
+    let dot_color = if dots.hovered() || menu_open { strong } else { weak };
+    if show_dots {
+        for i in -1..=1 {
+            p.circle_filled(dots_rect.center() + egui::vec2(0.0, i as f32 * 4.5), 1.6, dot_color);
+        }
+    }
+
+    // A round picture with the chat's initials, and the service's small badge on its corner.
+    let av = egui::pos2(rect.min.x + 10.0 + 21.0, rect.center().y);
+    draw_avatar(&p, av, 21.0, &row.name, row.group);
+    let badge_c = av + egui::vec2(15.0, 14.0);
+    p.circle_filled(badge_c, 9.0, ring);
+    draw_badge(&p, badge_c, 7.0, row.source);
+    let name_x = av.x + 21.0 + 12.0;
+
+    let unread = row.unread > 0;
+    let right_edge = if show_dots { dots_rect.min.x - 4.0 } else { rect.max.x - 12.0 };
+    let time_color = if unread && !row.muted { accent } else { weak };
+    let time = p.layout_no_wrap(row.time_label.clone(), FontId::proportional(11.5), time_color);
+    let mut time_pos = egui::pos2(right_edge - time.size().x, rect.min.y + 13.0);
+    p.galley(time_pos, time, time_color);
+    if row.muted {
+        // A small bell with a slash.
+        let c = egui::pos2(time_pos.x - 10.0, rect.min.y + 21.0);
+        draw_muted(&p, c, weak);
+        time_pos.x -= 20.0;
+    }
+
+    let name_family = if unread { bold() } else { FontFamily::Proportional };
+    let name = one_line(&p, &row.name, FontId::new(14.5, name_family), if unread { strong } else { text }, time_pos.x - name_x - 8.0);
+    p.galley(egui::pos2(name_x, rect.min.y + 11.0), name, text);
+
+    let mut snippet_right = rect.max.x - 12.0;
+    if unread {
+        let count = row.unread.min(99).to_string();
+        let fill = if row.muted { weak.gamma_multiply(0.8) } else { accent };
+        let on = if visuals.dark_mode && !row.muted { Color32::from_rgb(20, 22, 30) } else { Color32::WHITE };
+        let g = p.layout_no_wrap(count, FontId::new(11.0, bold()), on);
+        let w = (g.size().x + 12.0).max(20.0);
+        let pill = Rect::from_center_size(egui::pos2(rect.max.x - 12.0 - w / 2.0, rect.min.y + 43.0), egui::vec2(w, 20.0));
+        p.rect_filled(pill, 10.0, fill);
+        p.galley(pill.center() - g.size() / 2.0, g, on);
+        snippet_right = pill.min.x - 8.0;
+    }
+    let snippet = one_line(&p, &row.snippet, FontId::proportional(12.5), if unread { text } else { weak }, snippet_right - name_x);
+    p.galley(egui::pos2(name_x, rect.min.y + 34.0), snippet, weak);
+
+    let what = match row.source {
+        Source::Messages => "Google Messages (SMS/RCS). Right-click for options.",
+        Source::Signal if row.group => "Signal group. Right-click for options.",
+        Source::Signal => "Signal. Right-click for options.",
+    };
+    let dots = dots.on_hover_text("Options");
+    let resp = resp.on_hover_text(what);
+
+    let mut act = None;
+    // Menus open toward the left so they stay over the list, not under the web page.
+    egui::Popup::menu(&dots)
+        .id(menu_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::TOP_END])
+        .show(|ui| act = row_menu(ui, row));
+    egui::Popup::context_menu(&resp)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
+        .show(|ui| {
+            if let Some(a) = row_menu(ui, row) {
+                act = Some(a);
+            }
+        });
+    (resp.clicked(), act)
+}
+
+/// Text cut to one line with "…" when it doesn't fit.
+fn one_line(p: &egui::Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(12.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    p.layout_job(job)
+}
+
+/// The small mark next to each chat that says which service it's on: a rounded square with
+/// M for Google Messages, a circle with S for Signal (neutral marks, not the services' logos).
+fn draw_badge(p: &egui::Painter, c: Pos2, r: f32, source: Source) {
+    let info = protocols::info(source);
+    match info.shape {
+        BadgeShape::RoundedSquare => {
+            p.rect_filled(Rect::from_center_size(c, Vec2::splat(r * 2.0)), r * 0.45, info.badge);
+            p.text(c, egui::Align2::CENTER_CENTER, info.letter, FontId::new(r * 1.25, bold()), Color32::WHITE);
+        }
+        BadgeShape::Circle => {
+            p.circle_filled(c, r, info.badge);
+            p.text(c, egui::Align2::CENTER_CENTER, info.letter, FontId::new(r * 1.3, bold()), Color32::WHITE);
+        }
+    }
+}
+
+/// A chat screen's header: the chat's picture with the service's badge, its name, a line
+/// saying what it is, and optionally a button on the right. Returns whether it was clicked.
+#[allow(clippy::too_many_arguments)]
+fn chat_header(
+    ui: &mut egui::Ui,
+    header: Rect,
+    pal: &Palette,
+    name: &str,
+    group: bool,
+    source: Source,
+    what: &str,
+    button: Option<&str>,
+) -> bool {
+    let top_round = egui::CornerRadius { nw: CARD_RADIUS, ne: CARD_RADIUS, sw: 0, se: 0 };
+    ui.painter().rect_filled(header, top_round, pal.list);
+    let mut clicked = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(egui::vec2(24.0, 0.0))), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
+            draw_avatar(ui.painter(), r.center(), 20.0, name, group);
+            let bc = r.center() + egui::vec2(14.0, 14.0);
+            ui.painter().circle_filled(bc, 8.5, pal.list);
+            draw_badge(ui.painter(), bc, 6.5, source);
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(egui::RichText::new(name).family(bold()).size(16.0).color(ui.visuals().strong_text_color()));
+                ui.label(egui::RichText::new(what).size(11.5).weak());
+            });
+            if let Some(label) = button {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = egui::Button::new(egui::RichText::new(label).size(12.5)).corner_radius(14).min_size(egui::vec2(0.0, 28.0));
+                    clicked = ui.add(b).on_hover_text("Show this chat in Google Messages' own page (pictures, files, settings)").clicked();
+                });
+            }
+        });
+    });
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().hline(header.x_range(), header.max.y, line);
+    clicked
+}
+
+/// A small "reply" arrow: up from the bottom right, then curving left to an arrowhead.
+fn draw_reply_arrow(p: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = egui::Stroke::new(1.7, color);
+    let mut path: Vec<Pos2> = vec![egui::pos2(c.x + 6.0, c.y + 6.0), egui::pos2(c.x + 6.0, c.y + 2.0)];
+    // A quarter turn from pointing up to pointing left.
+    for i in 1..=6 {
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / 6.0;
+        path.push(egui::pos2(c.x + 1.0 + 5.0 * a.cos(), c.y + 2.0 - 5.0 * a.sin()));
+    }
+    path.push(egui::pos2(c.x - 6.0, c.y - 3.0));
+    p.add(egui::Shape::line(path, stroke));
+    p.line_segment([egui::pos2(c.x - 6.0, c.y - 3.0), egui::pos2(c.x - 2.5, c.y - 6.5)], stroke);
+    p.line_segment([egui::pos2(c.x - 6.0, c.y - 3.0), egui::pos2(c.x - 2.5, c.y + 0.5)], stroke);
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// An on/off switch: a rounded track with a knob, accent-coloured when on.
+fn toggle(ui: &mut egui::Ui, on: &mut bool, pal: &Palette) -> egui::Response {
+    let size = egui::vec2(44.0, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let off_fill = ui.visuals().widgets.inactive.bg_fill;
+    let track = Color32::from_rgb(
+        egui::lerp(off_fill.r() as f32..=pal.accent.r() as f32, t) as u8,
+        egui::lerp(off_fill.g() as f32..=pal.accent.g() as f32, t) as u8,
+        egui::lerp(off_fill.b() as f32..=pal.accent.b() as f32, t) as u8,
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, size.y / 2.0, track);
+    if resp.hovered() {
+        p.rect_stroke(rect, size.y / 2.0, egui::Stroke::new(1.0, pal.accent), egui::StrokeKind::Outside);
+    }
+    let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    p.circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, "On"));
+    resp
+}
+
+/// The page shows a quoted message as "Name: text" (or just the text); split off the name.
+fn split_quote(q: &str) -> (String, String) {
+    match q.split_once(": ") {
+        Some((who, text)) if who.chars().count() <= 40 && !who.contains('\n') => (who.trim().to_owned(), text.trim().to_owned()),
+        _ => (String::new(), q.trim().to_owned()),
+    }
+}
+
+/// Text as a JavaScript string literal with every character other than plain letters, digits
+/// and spaces written as a \u escape, so no text can ever break out of the script it's put in.
+fn js_string(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len() * 2 + 2);
+    out.push('\'');
+    for u in text.encode_utf16() {
+        match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() || b == b' ' => out.push(b as char),
+            _ => {
+                let _ = write!(out, "\\u{u:04x}");
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Calm, distinct colours for chat pictures, picked by the chat's name.
+const AVATAR_COLORS: &[Color32] = &[
+    Color32::from_rgb(92, 107, 192),
+    Color32::from_rgb(0, 137, 123),
+    Color32::from_rgb(230, 112, 40),
+    Color32::from_rgb(214, 51, 108),
+    Color32::from_rgb(142, 68, 173),
+    Color32::from_rgb(30, 136, 229),
+    Color32::from_rgb(67, 160, 71),
+    Color32::from_rgb(141, 110, 99),
+    Color32::from_rgb(0, 151, 167),
+    Color32::from_rgb(229, 57, 53),
+];
+
+/// Up to two initials from a name; none for phone numbers and the like.
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphabetic())
+        .take(2)
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// A chat's round picture: its initials on a colour picked from the name, or a person
+/// (two for a group) when the name has no letters to show.
+fn draw_avatar(p: &egui::Painter, c: Pos2, r: f32, name: &str, group: bool) {
+    let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    let fill = AVATAR_COLORS[hash as usize % AVATAR_COLORS.len()];
+    p.circle_filled(c, r, fill);
+    let letters = initials(name);
+    if !letters.is_empty() && !group {
+        p.text(c, egui::Align2::CENTER_CENTER, letters, FontId::new(r * 0.78, bold()), Color32::WHITE);
+        return;
+    }
+    let white = Color32::from_white_alpha(235);
+    let person = |head: Pos2, scale: f32, color: Color32| {
+        p.circle_filled(head, r * 0.27 * scale, color);
+        // Shoulders: a circle's top, kept inside the picture.
+        let body_c = head + egui::vec2(0.0, r * 0.78 * scale);
+        let body_r = r * 0.5 * scale;
+        let pts: Vec<Pos2> = (0..40)
+            .map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / 40.0;
+                let q = body_c + egui::vec2(a.cos(), a.sin()) * body_r;
+                let d = q - c;
+                if d.length() > r * 0.94 { c + d.normalized() * r * 0.94 } else { q }
+            })
+            .collect();
+        p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    };
+    if group {
+        person(c + egui::vec2(-r * 0.3, -r * 0.2), 0.8, white.gamma_multiply(0.75));
+        person(c + egui::vec2(r * 0.22, -r * 0.12), 0.9, white);
+    } else {
+        person(c + egui::vec2(0.0, -r * 0.22), 1.0, white);
+    }
+}
+
+/// A small bell with a slash through it (a muted chat).
+fn draw_muted(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = egui::Stroke::new(1.3, color);
+    let bell = vec![
+        c + egui::vec2(-4.5, 3.0),
+        c + egui::vec2(-3.5, -1.5),
+        c + egui::vec2(-2.0, -4.0),
+        c + egui::vec2(2.0, -4.0),
+        c + egui::vec2(3.5, -1.5),
+        c + egui::vec2(4.5, 3.0),
+    ];
+    p.add(egui::Shape::closed_line(bell, s));
+    p.circle_filled(c + egui::vec2(0.0, 4.8), 1.3, color);
+    p.line_segment([c + egui::vec2(-5.5, -5.0), c + egui::vec2(5.5, 6.0)], s);
+}
+
+/// A filled, rounded button in the theme's strong colour, for the main action on screen.
+fn primary_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool, text: &str) -> egui::Response {
+    let b = egui::Button::new(egui::RichText::new(text).family(bold()).size(13.0).color(pal.sent_text))
+        .fill(pal.sent)
+        .corner_radius(16)
+        .min_size(egui::vec2(0.0, 30.0));
+    ui.add_enabled(enabled, b)
+}
+
+/// A round send button with a paper-plane arrow.
+fn send_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
+    let c = rect.center();
+    let fill = if !enabled {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    } else if resp.hovered() {
+        pal.sent.gamma_multiply(0.85)
+    } else {
+        pal.sent
+    };
+    let on = if enabled { pal.sent_text } else { ui.visuals().weak_text_color() };
+    let p = ui.painter();
+    p.circle_filled(c, 17.0, fill);
+    let tip = c + egui::vec2(7.5, 0.0);
+    let wing_top = c + egui::vec2(-6.5, -7.0);
+    let wing_bottom = c + egui::vec2(-6.5, 7.0);
+    let notch = c + egui::vec2(-3.0, 0.0);
+    p.add(egui::Shape::convex_polygon(vec![tip, wing_bottom, notch], on, egui::Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![tip, notch, wing_top], on, egui::Stroke::NONE));
+    resp
+}
+
+/// The rounded search box with a magnifying glass.
+fn search_field(ui: &mut egui::Ui, text: &mut String) {
+    let v = ui.visuals().clone();
+    egui::Frame::new()
+        .fill(v.extreme_bg_color)
+        .stroke(v.widgets.noninteractive.bg_stroke)
+        .corner_radius(18)
+        .inner_margin(egui::Margin { left: 12, right: 10, top: 1, bottom: 1 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), Sense::hover());
+                let s = egui::Stroke::new(1.6, v.weak_text_color());
+                let c = r.center() + egui::vec2(-1.5, -1.5);
+                ui.painter().circle_stroke(c, 5.0, s);
+                ui.painter().line_segment([c + egui::vec2(3.7, 3.7), c + egui::vec2(7.5, 7.5)], s);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("Search")
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::symmetric(0, 8))
+                        .desired_width(ui.available_width()),
+                );
+            });
+        });
+}
+
+/// A clickable status in the top bar: badge, coloured dot, words.
+fn status_item(ui: &mut egui::Ui, source: Source, color: Color32, text: &str) -> egui::Response {
+    // A pill: service badge, words, and a coloured light at the end.
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), ui.visuals().text_color());
+    let size = egui::vec2(5.0 + 18.0 + 7.0 + galley.size().x + 10.0 + 8.0 + 10.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let v = ui.visuals();
+    let p = ui.painter();
+    let fill = if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.widgets.inactive.weak_bg_fill };
+    p.rect_filled(rect, 14.0, fill);
+    draw_badge(p, egui::pos2(rect.min.x + 5.0 + 9.0, rect.center().y), 9.0, source);
+    let tx = rect.min.x + 5.0 + 18.0 + 7.0;
+    p.galley(egui::pos2(tx, rect.center().y - galley.size().y / 2.0), galley.clone(), v.text_color());
+    let light = egui::pos2(tx + galley.size().x + 10.0 + 4.0, rect.center().y);
+    p.circle_filled(light, 6.5, color.gamma_multiply(0.25));
+    p.circle_filled(light, 4.0, color);
+    resp
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
+    ui.add_space(6.0);
+}
+
+fn hint_button(ui: &mut egui::Ui, text: &str, button: &str) -> bool {
+    hint(ui, text);
+    let clicked = ui.button(button).clicked();
+    ui.add_space(6.0);
+    clicked
+}
+
+/// The emoji grid; returns the one clicked.
+fn emoji_picker(ui: &mut egui::Ui) -> Option<&'static str> {
+    let mut picked = None;
+    ui.set_width(330.0);
+    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+        for (group, list) in EMOJI {
+            ui.label(egui::RichText::new(*group).small().weak());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                for e in list.split(' ').filter(|e| !e.is_empty()) {
+                    let b = egui::Button::new(egui::RichText::new(e).size(20.0)).frame(false).min_size(egui::vec2(34.0, 32.0));
+                    if ui.add(b).clicked() {
+                        picked = Some(e);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+    picked
+}
+
+/// Puts text where the cursor is in a text box (or at the end) and moves the cursor after it.
+fn insert_at_cursor(ctx: &egui::Context, id: egui::Id, text: &mut String, insert: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let total = text.chars().count();
+    let (start, end) = match state.cursor.char_range() {
+        Some(r) => {
+            let (a, b) = (r.primary.index.0.min(total), r.secondary.index.0.min(total));
+            (a.min(b), a.max(b))
+        }
+        None => (total, total),
+    };
+    let byte = |i: usize| text.char_indices().nth(i).map(|(b, _)| b).unwrap_or(text.len());
+    let (bs, be) = (byte(start), byte(end));
+    text.replace_range(bs..be, insert);
+    let after = start + insert.chars().count();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(after))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Draws one item of a long list; when it's out of sight and its height is known from an
+/// earlier frame at this width, only its space is kept, so long chats scroll and redraw quickly.
+fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) -> Option<R>) -> Option<R> {
+    let width = ui.available_width();
+    if let Some((w, h)) = ui.data(|d| d.get_temp::<(f32, f32)>(key)) {
+        let place = Rect::from_min_size(ui.cursor().min, egui::vec2(width, h));
+        if (w - width).abs() < 0.5 && !ui.is_rect_visible(place) {
+            ui.allocate_space(egui::vec2(width, h));
+            return None;
+        }
+    }
+    let inner = ui.scope(draw);
+    let h = inner.response.rect.height();
+    ui.data_mut(|d| d.insert_temp(key, (width, h)));
+    inner.inner
+}
+
+/// One message bubble with the message it quotes (if it's a reply) and its reactions. Hovering
+/// shows small buttons beside it: a smiley that offers quick reactions (`can_react`) and a
+/// Reply arrow (`can_reply`). Returns what was picked.
+fn bubble(
+    ui: &mut egui::Ui,
+    m: &signal::Message,
+    pal: &Palette,
+    time: &str,
+    can_react: bool,
+    can_reply: bool,
+    previews: &Previews,
+) -> Option<BubbleAction> {
+    let max_w = (ui.available_width() * 0.72).max(140.0);
+    let link = bubble_link(m, previews);
+    let (fill, color) = if m.outgoing {
+        (pal.sent, pal.sent_text)
+    } else if pal.dark {
+        (pal.received, ui.visuals().text_color())
+    } else {
+        (pal.received, Color32::from_rgb(32, 33, 36))
+    };
+    // A message of only a few emoji is shown big, as Signal does.
+    let jumbo = m.text.chars().count() <= 12
+        && m.text.chars().any(|c| c as u32 >= 0x2000)
+        && !m.text.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation());
+    let text_size = if jumbo { 32.0 } else { 14.0 };
+    // Size the bubble to its text (up to max_w), so short messages get short bubbles.
+    let p = ui.painter();
+    let natural = [
+        // Each line of a message that has several.
+        m.text
+            .lines()
+            .map(|l| p.layout_no_wrap(l.to_owned(), FontId::proportional(text_size), color).size().x)
+            .fold(0.0f32, f32::max),
+        p.layout_no_wrap(time.to_owned(), FontId::proportional(10.5), color).size().x,
+        p.layout_no_wrap(m.sender.clone(), FontId::new(12.0, bold()), color).size().x,
+        // A quoted message: its writer and (one line of) its text, inside the quote box.
+        m.quote.as_ref().map_or(0.0, |(who, text)| {
+            let first = text.replace('\n', " ");
+            p.layout_no_wrap(who.clone(), FontId::new(11.5, bold()), color)
+                .size()
+                .x
+                .max(p.layout_no_wrap(first, FontId::proportional(12.5), color).size().x)
+                + 20.0
+        }),
+        // A link's preview gets room to read.
+        match &link {
+            LinkView::Card { .. } => 270.0,
+            LinkView::Loading(_) | LinkView::Ask(_) => 200.0,
+            LinkView::None => 0.0,
+        },
+    ]
+    .into_iter()
+    .fold(0.0f32, f32::max);
+    let content_w = natural.ceil().clamp(20.0, max_w);
+    let bubble_w = content_w + 26.0;
+
+    // The buttons beside the bubble (drawn only while the pointer is on this message), the
+    // smiley nearest the bubble.
+    let tools: Vec<bool> = match (can_react, can_reply) {
+        (true, true) if m.outgoing => vec![false, true],
+        (true, true) => vec![true, false],
+        (true, false) => vec![true],
+        (false, true) => vec![false],
+        (false, false) => Vec::new(),
+    };
+    let tool_w = 26.0;
+    let strip_w = tools.len() as f32 * (tool_w + 2.0);
+    let spacing = ui.spacing().item_spacing.x;
+    // (is the smiley, its place, its response)
+    let tool_strip = |ui: &mut egui::Ui| -> Vec<(bool, Rect, egui::Response)> {
+        tools
+            .iter()
+            .map(|&smiley| {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(tool_w, 26.0), Sense::click());
+                ui.add_space(2.0 - spacing);
+                (smiley, r, resp)
+            })
+            .collect()
+    };
+    let row = ui.horizontal(|ui| {
+        let mut buttons = Vec::new();
+        if m.outgoing {
+            ui.add_space((ui.available_width() - bubble_w - strip_w - spacing).max(0.0));
+            buttons = tool_strip(ui);
+        }
+        // Rounded, with the corner nearest the sender tucked in, like a speech bubble.
+        let corners = if m.outgoing {
+            egui::CornerRadius { nw: 18, ne: 18, sw: 18, se: 5 }
+        } else {
+            egui::CornerRadius { nw: 18, ne: 18, sw: 5, se: 18 }
+        };
+        // Room at the bottom for the reaction badge that overlaps the bubble's edge.
+        let bottom = if m.reactions.is_empty() { 8 } else { 14 };
+        let frame = egui::Frame::new()
+            .fill(fill)
+            .corner_radius(corners)
+            .inner_margin(egui::Margin { left: 13, right: 13, top: 8, bottom })
+            .show(ui, |ui| {
+                ui.set_width(content_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if !m.sender.is_empty() {
+                        ui.label(egui::RichText::new(&m.sender).size(12.0).family(bold()).color(color));
+                    }
+                    if let Some((who, text)) = &m.quote {
+                        // The message this one replies to, in a tinted box with a bar on its left.
+                        let tint = if m.outgoing || pal.dark {
+                            Color32::from_white_alpha(28)
+                        } else {
+                            Color32::from_black_alpha(14)
+                        };
+                        let bar = if m.outgoing { color.gamma_multiply(0.85) } else { pal.accent };
+                        let q = egui::Frame::new()
+                            .fill(tint)
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin { left: 11, right: 8, top: 4, bottom: 5 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if !who.is_empty() {
+                                    ui.label(egui::RichText::new(who).size(11.5).family(bold()).color(color));
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text.replace('\n', " ")).size(12.5).color(color.gamma_multiply(0.85)),
+                                    )
+                                    .truncate(),
+                                );
+                            })
+                            .response
+                            .rect;
+                        let left = egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 };
+                        ui.painter().rect_filled(Rect::from_min_size(q.min, egui::vec2(3.0, q.height())), left, bar);
+                        ui.add_space(3.0);
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(&m.text).size(text_size).color(color)).wrap());
+                    if !matches!(link, LinkView::None) {
+                        ui.add_space(4.0);
+                        let tint = if m.outgoing || pal.dark {
+                            Color32::from_white_alpha(28)
+                        } else {
+                            Color32::from_black_alpha(14)
+                        };
+                        // The same link can be in several messages, so each card's id is the message's.
+                        let id = egui::Id::unique(("link-card", m.time_ms, m.author.as_str(), m.outgoing));
+                        bubble_link_card(ui, &link, previews, color, tint, pal, id);
+                    }
+                    // The time sits in the bubble's bottom-right corner.
+                    if !time.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            ui.label(egui::RichText::new(time).size(10.5).color(color.gamma_multiply(0.7)));
+                        });
+                    }
+                });
+            });
+        if !m.outgoing {
+            buttons = tool_strip(ui);
+        }
+        (buttons, frame.response.rect)
+    });
+    let (buttons, bubble_rect) = row.inner;
+
+    let mut picked = None;
+    let popup_id = egui::Id::unique(("react", m.time_ms, m.author.as_str()));
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let pointer_here = popup_open || ui.rect_contains_pointer(row.response.rect);
+    for (smiley, rect, resp) in buttons {
+        if pointer_here {
+            let v = ui.visuals();
+            if resp.hovered() || (smiley && popup_open) {
+                ui.painter().circle_filled(rect.center(), 12.0, v.widgets.hovered.weak_bg_fill);
+            }
+            if smiley {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "🙂", FontId::proportional(15.0), v.text_color());
+            } else {
+                draw_reply_arrow(ui.painter(), rect.center(), v.text_color());
+            }
+        }
+        if !smiley {
+            if resp.on_hover_text("Reply").clicked() {
+                picked = Some(BubbleAction::Reply);
+            }
+            continue;
+        }
+        let resp = resp.on_hover_text("React");
+        egui::Popup::menu(&resp)
+            .id(popup_id)
+            .align(if m.outgoing { egui::RectAlign::TOP_END } else { egui::RectAlign::TOP_START })
+            .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::BOTTOM_END])
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    for e in QUICK_REACTIONS {
+                        let chosen = m.mine.as_deref() == Some(*e);
+                        let b = egui::Button::new(egui::RichText::new(*e).size(22.0))
+                            .frame(chosen)
+                            .min_size(egui::vec2(36.0, 34.0));
+                        if ui.add(b).on_hover_text(if chosen { "Take back" } else { "" }).clicked() {
+                            picked = Some(BubbleAction::React((*e).to_owned()));
+                        }
+                    }
+                    // Reply, in line with the reactions.
+                    if can_reply {
+                        ui.separator();
+                        let b = egui::Button::new(egui::RichText::new("Reply").size(13.5))
+                            .frame(false)
+                            .min_size(egui::vec2(0.0, 34.0));
+                        if ui.add(b).on_hover_text("Reply to this message, quoting it").clicked() {
+                            picked = Some(BubbleAction::Reply);
+                        }
+                    }
+                });
+            });
+    }
+
+    // Reactions as small round badges hanging off the bubble's bottom edge (bottom-right for
+    // received messages, bottom-left for sent ones), as Signal shows them. Clicking one adds
+    // (or takes back) that reaction.
+    if !m.reactions.is_empty() {
+        let v = ui.visuals().clone();
+        let chip_h = 26.0;
+        let gap = 3.0;
+        let chips: Vec<(String, Arc<egui::Galley>, f32)> = m
+            .reactions
+            .iter()
+            .map(|(e, n)| {
+                let label = if *n > 1 { format!("{e} {n}") } else { e.clone() };
+                let g = ui.painter().layout_no_wrap(label, FontId::proportional(16.0), v.text_color());
+                let w = (g.size().x + 14.0).max(chip_h);
+                (e.clone(), g, w)
+            })
+            .collect();
+        let total: f32 = chips.iter().map(|c| c.2).sum::<f32>() + gap * (chips.len() as f32 - 1.0);
+        let mut x = if m.outgoing { bubble_rect.min.x + 8.0 } else { bubble_rect.max.x - 8.0 - total };
+        // A little over a third of each badge sits on the bubble, the rest hangs below it.
+        let inside = 10.0;
+        let top = bubble_rect.max.y - inside;
+        // The space the badges take below the bubble.
+        ui.add_space(chip_h - inside);
+        for (e, g, w) in chips {
+            let r = Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, chip_h));
+            x += w + gap;
+            let id = egui::Id::unique(("reaction", m.time_ms, m.author.as_str(), e.as_str()));
+            let resp = ui.interact(r, id, if can_react { Sense::click() } else { Sense::hover() });
+            let mine = m.mine.as_deref() == Some(e.as_str());
+            let p = ui.painter();
+            // A ring in the chat's background colour makes the badge look cut out of the bubble.
+            p.rect_filled(r.expand(2.0), chip_h / 2.0 + 2.0, pal.panel);
+            let fill = if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { pal.received };
+            p.rect_filled(r, chip_h / 2.0, fill);
+            if mine {
+                p.rect_stroke(r, chip_h / 2.0, egui::Stroke::new(1.5, v.hyperlink_color), egui::StrokeKind::Inside);
+            }
+            p.galley(r.center() - g.size() / 2.0, g, v.text_color());
+            let resp = resp.on_hover_text(if mine { "Your reaction (click to take back)" } else { "Add this reaction" });
+            if resp.clicked() {
+                picked = Some(BubbleAction::React(e));
+            }
+        }
+        ui.add_space(4.0);
+    }
+    picked
+}
+
+/// What a message bubble shows for the link in it.
+enum LinkView {
+    None,
+    /// Someone else's link: its page is only fetched when the person asks.
+    Ask(String),
+    Loading(String),
+    Card { url: String, site: String, title: String, description: String, picture: Option<egui::TextureHandle> },
+}
+
+/// The link preview for a message: the fetched one, else the one the message came with (Signal),
+/// fetching it for links the person sent and offering it for links others sent.
+fn bubble_link(m: &signal::Message, previews: &Previews) -> LinkView {
+    let carried = m.link.as_ref().filter(|l| linkpreview::allowed(&l.url));
+    let Some(url) = carried.map(|l| l.url.clone()).or_else(|| linkpreview::first_url(&m.text)) else {
+        return LinkView::None;
+    };
+    if m.outgoing {
+        previews.request(&url);
+    }
+    match (previews.get(&url), carried) {
+        (Some(Shown::Ready(c, picture)), _) => LinkView::Card {
+            url,
+            site: c.site.clone(),
+            title: c.title.clone(),
+            description: c.description.clone(),
+            picture,
+        },
+        (_, Some(l)) => LinkView::Card {
+            site: link_host(&url),
+            title: if l.title.is_empty() { link_host(&url) } else { l.title.clone() },
+            description: l.description.clone(),
+            url,
+            picture: None,
+        },
+        (Some(Shown::Loading), _) => LinkView::Loading(url),
+        (Some(Shown::Failed), _) => LinkView::None,
+        (None, _) if m.outgoing => LinkView::Loading(url),
+        (None, _) => LinkView::Ask(url),
+    }
+}
+
+fn link_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned()))
+        .unwrap_or_default()
+}
+
+/// Text cut to a few lines with "…".
+fn rows_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = rows;
+    ui.painter().layout_job(job)
+}
+
+/// The part of a picture that fills a box of another shape without stretching (centred).
+fn cover_uv(picture: Vec2, target: Vec2) -> Rect {
+    let (src, dst) = (picture.x / picture.y.max(1.0), target.x / target.y.max(1.0));
+    if src > dst {
+        let w = dst / src;
+        Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = src / dst;
+        Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+/// A link's preview inside its message bubble: the page's picture, title, description and site.
+/// Clicking it opens the link in the browser.
+fn bubble_link_card(
+    ui: &mut egui::Ui,
+    link: &LinkView,
+    previews: &Previews,
+    color: Color32,
+    tint: Color32,
+    pal: &Palette,
+    id: egui::Id,
+) {
+    let width = ui.available_width();
+    match link {
+        LinkView::None => {}
+        LinkView::Ask(url) => {
+            let text = egui::RichText::new(format!("Show a preview of {}", link_host(url))).size(12.0).color(color);
+            let b = egui::Button::new(text).fill(tint).stroke(egui::Stroke::NONE).corner_radius(10).min_size(egui::vec2(0.0, 26.0));
+            if ui.add(b).on_hover_text("Fetches the page's title and picture").clicked() {
+                previews.request(url);
+            }
+        }
+        LinkView::Loading(url) => {
+            egui::Frame::new().fill(tint).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(width - 20.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(color));
+                    ui.label(egui::RichText::new(format!("Getting a preview of {}…", link_host(url))).size(12.0).color(color));
+                });
+            });
+        }
+        LinkView::Card { url, site, title, description, picture } => {
+            let resp = egui::Frame::new()
+                .fill(tint)
+                .corner_radius(10)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if let Some(tex) = picture {
+                        let size = tex.resolution_vec2();
+                        let h = (width * size.y / size.x.max(1.0)).clamp(70.0, 180.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), Sense::hover());
+                        egui::Image::new((tex.id(), rect.size()))
+                            .uv(cover_uv(size, rect.size()))
+                            .corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
+                            .paint_at(ui, rect);
+                    }
+                    egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 7, bottom: 8 }).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let w = width - 20.0;
+                        ui.set_width(w);
+                        ui.label(rows_galley(ui, title, FontId::new(13.0, bold()), color, w, 2));
+                        if !description.is_empty() {
+                            ui.label(rows_galley(ui, description, FontId::proportional(12.0), color.gamma_multiply(0.85), w, 2));
+                        }
+                        ui.label(rows_galley(ui, site, FontId::proportional(11.0), color.gamma_multiply(0.65), w, 1));
+                    });
+                })
+                .response;
+            let resp = ui
+                .interact(resp.rect, id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(url.as_str());
+            if resp.hovered() {
+                ui.painter().rect_stroke(resp.rect, 10, egui::Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                shell::open_in_browser(url);
+            }
+        }
+    }
+}
+
+/// The preview of the link being written, above the message box. Returns whether × was clicked.
+fn compose_preview(ui: &mut egui::Ui, pal: &Palette, url: &str, shown: &Shown) -> bool {
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    let v = ui.visuals().clone();
+    let mut close = false;
+    egui::Frame::new()
+        .fill(pal.list)
+        .stroke(line)
+        .corner_radius(12)
+        .inner_margin(egui::Margin { left: 8, right: 6, top: 8, bottom: 8 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (thumb, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
+                match shown {
+                    Shown::Ready(_, Some(tex)) => {
+                        egui::Image::new((tex.id(), thumb.size()))
+                            .uv(cover_uv(tex.resolution_vec2(), thumb.size()))
+                            .corner_radius(8)
+                            .paint_at(ui, thumb);
+                    }
+                    Shown::Loading => {
+                        ui.painter().rect_filled(thumb, 8, pal.received);
+                        ui.put(thumb.shrink(18.0), egui::Spinner::new().color(v.weak_text_color()));
+                    }
+                    _ => {
+                        ui.painter().rect_filled(thumb, 8, pal.received);
+                        draw_link_mark(ui.painter(), thumb.center(), v.weak_text_color());
+                    }
+                }
+                ui.add_space(4.0);
+                let text_w = ui.available_width() - 34.0;
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let strong = v.strong_text_color();
+                    match shown {
+                        Shown::Ready(card, _) => {
+                            ui.label(rows_galley(ui, &card.title, FontId::new(13.0, bold()), strong, text_w, 1));
+                            if !card.description.is_empty() {
+                                ui.label(rows_galley(ui, &card.description, FontId::proportional(12.0), v.text_color(), text_w, 1));
+                            }
+                            ui.label(rows_galley(ui, &card.site, FontId::proportional(11.0), v.weak_text_color(), text_w, 1));
+                        }
+                        _ => {
+                            ui.label(egui::RichText::new("Getting a preview…").size(13.0).family(bold()).color(strong));
+                            ui.label(egui::RichText::new(link_host(url)).size(11.0).color(v.weak_text_color()));
+                        }
+                    }
+                });
+                let x = egui::Button::new(egui::RichText::new("✕").size(13.0)).frame(false).corner_radius(13).min_size(egui::vec2(26.0, 26.0));
+                if ui.add(x).on_hover_text("Send without the preview").clicked() {
+                    close = true;
+                }
+            });
+        });
+    close
+}
+
+/// Two linked rings: a plain "link" mark.
+fn draw_link_mark(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = egui::Stroke::new(2.0, color);
+    for (dx, dy) in [(-4.0, 4.0), (4.0, -4.0)] {
+        let r = Rect::from_center_size(c + egui::vec2(dx, dy), egui::vec2(16.0, 9.0));
+        let rot = egui::emath::Rot2::from_angle(-std::f32::consts::FRAC_PI_4);
+        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+            .map(|q| c + egui::vec2(dx, dy) + rot * (q - r.center()));
+        p.add(egui::Shape::closed_line(corners.to_vec(), s));
+    }
+}
+
+/// The message box's right-click menu: cut, copy, paste, select all.
+fn edit_menu(ui: &mut egui::Ui, id: egui::Id, chars: usize) {
+    let ctx = ui.ctx().clone();
+    let run = |cmd: egui::ViewportCommand| {
+        ctx.memory_mut(|m| m.request_focus(id));
+        ctx.send_viewport_cmd(cmd);
+    };
+    if ui.button("Cut").clicked() {
+        run(egui::ViewportCommand::RequestCut);
+        ui.close();
+    }
+    if ui.button("Copy").clicked() {
+        run(egui::ViewportCommand::RequestCopy);
+        ui.close();
+    }
+    if ui.button("Paste").clicked() {
+        run(egui::ViewportCommand::RequestPaste);
+        ui.close();
+    }
+    ui.separator();
+    if ui.add_enabled(chars > 0, egui::Button::new("Select all")).clicked() {
+        if let Some(mut state) = egui::TextEdit::load_state(&ctx, id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(chars),
+            )));
+            state.store(&ctx, id);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+        ui.close();
+    }
+}
+
+/// A made-up picture for the check's sample previews: sky and two ridges.
+fn sample_picture(sky: [u8; 3], low: [u8; 3], ridge: [u8; 3]) -> egui::ColorImage {
+    let (w, h) = (480usize, 270usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, t) = (x as f32 / w as f32, y as f32 / h as f32);
+            let near = 0.74 + 0.07 * (fx * 5.0 + 1.0).sin();
+            let far = 0.52 + 0.11 * (fx * 7.0).sin() + 0.04 * (fx * 19.0).sin();
+            let c = if t > near {
+                ridge.map(|v| (v as f32 * 0.6) as u8)
+            } else if t > far {
+                ridge
+            } else {
+                let k = t / 0.6;
+                [0, 1, 2].map(|i| (sky[i] as f32 + (low[i] as f32 - sky[i] as f32) * k.min(1.0)) as u8)
+            };
+            px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &px)
+}
+
+const SAMPLE_LINK_1: &str = "https://example.org/trails/ridge-loop";
+const SAMPLE_LINK_2: &str = "https://example.com/visit/parking";
+
+/// A neutral speech-bubble mark (not any company's logo).
+fn draw_logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let p = ui.painter();
+    let blue = Color32::from_rgb(52, 120, 246);
+    let body = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + size * 0.8));
+    p.rect_filled(body, size * 0.25, blue);
+    let tail = vec![
+        egui::pos2(rect.min.x + size * 0.22, body.max.y - 1.0),
+        egui::pos2(rect.min.x + size * 0.48, body.max.y - 1.0),
+        egui::pos2(rect.min.x + size * 0.18, rect.max.y),
+    ];
+    p.add(egui::Shape::convex_polygon(tail, blue, egui::Stroke::NONE));
+    for i in 0..3 {
+        let c = egui::pos2(body.min.x + size * (0.3 + 0.2 * i as f32), body.center().y);
+        p.circle_filled(c, size * 0.07, Color32::WHITE);
+    }
+}
+
+/// Signal's encrypted database and its key live here.
+fn signal_dir() -> PathBuf {
+    crate::app_folder().join("Signal")
+}
+
+/// "Start over" for a Signal that isn't linked (or whose database is broken): its folder is
+/// moved aside and cleared, so the next start makes a fresh one. Only ever the app's own folder,
+/// and only when the person confirmed it in Options.
+fn forget_signal_folder() {
+    let dir = signal_dir();
+    let aside = dir.with_file_name(format!("Signal-reset-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let target = if std::fs::rename(&dir, &aside).is_ok() { aside } else { dir };
+    let _ = std::fs::remove_dir_all(target);
+}
+
+/// `--sample-chats`: made-up chats and messages for checking the layout (nothing is sent).
+fn fill_samples(shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_google: bool, previews: &Previews) -> View {
+    previews.put(Card {
+        url: SAMPLE_LINK_1.into(),
+        site: "Trail Notes".into(),
+        title: "Ridge Loop and Falls".into(),
+        description: "A 6-mile loop past two waterfalls, with wide views from the ridge. Moderate; about 3 hours.".into(),
+        image: Some(sample_picture([120, 170, 220], [235, 200, 160], [70, 110, 80])),
+        image_file: None,
+    });
+    previews.put(Card {
+        url: SAMPLE_LINK_2.into(),
+        site: "example.com".into(),
+        title: "Visitor parking".into(),
+        description: "Free parking in Lot B; the entrance is on Oak Street.".into(),
+        image: Some(sample_picture([90, 120, 190], [200, 180, 220], [90, 90, 110])),
+        image_file: None,
+    });
+    let now = chrono::Local::now().timestamp_millis() as u64;
+    let min = 60_000u64;
+    let g = |id: &str, name: &str, snippet: &str, time: &str, unread: bool| GoogleChat {
+        id: id.into(),
+        name: name.into(),
+        snippet: snippet.into(),
+        time: time.into(),
+        unread,
+    };
+    shared.lock().unwrap().google_chats = vec![
+        g("s1", "Dentist office", "Reminder: appointment tomorrow at 9:30", "5 min", true),
+        g("s2", "Jordan", "Sounds good, see you then", "Yesterday", false),
+        g("s3", "555-0142", "Your code is 482913", "Mon", false),
+    ];
+    if sample_google {
+        // `--sample-google`: a Google chat drawn by the app, as if read from the page.
+        let item = |divider: bool, outgoing: bool, text: &str, time: &str, media: &str| GoogleItem {
+            divider,
+            outgoing,
+            sender: String::new(),
+            text: text.into(),
+            time: time.into(),
+            media: media.into(),
+            ..Default::default()
+        };
+        let mut answer = item(false, true, "Perfect, see you then 👍", "8:07 AM", "");
+        answer.quote = "Dentist office: Reminder: appointment tomorrow at 9:30".into();
+        let conv = GoogleConv {
+            id: "s1".into(),
+            found: true,
+            items: vec![
+                item(true, false, "Yesterday", "", ""),
+                item(false, false, "Hi! This is a reminder of your cleaning appointment on Thursday.", "4:12 PM", ""),
+                item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", ""),
+                item(true, false, "Today", "", ""),
+                item(false, false, "Done. Here is the map to our new office.", "8:02 AM", ""),
+                item(false, false, "", "8:02 AM", "Photo"),
+                item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", ""),
+                answer,
+            ],
+        };
+        let mut s = shared.lock().unwrap();
+        s.google_conv = Some((conv, Instant::now()));
+    }
+    let mut st = signal.state.lock().unwrap();
+    st.link = Link::Ready;
+    let key = "c:sample-1".to_owned();
+    st.chats = vec![
+        signal::Chat {
+            key: key.clone(),
+            name: "Alex Rivera".into(),
+            snippet: "Are we still on for Saturday?".into(),
+            time_ms: now - 2 * min,
+            unread: 2,
+            ..Default::default()
+        },
+        signal::Chat {
+            key: "g:sample".into(),
+            name: "Hiking club".into(),
+            snippet: "Sam: trail map attached".into(),
+            time_ms: now - 26 * 60 * min,
+            unread: 3,
+            group: true,
+            muted: true,
+            ..Default::default()
+        },
+        signal::Chat {
+            key: "c:sample-2".into(),
+            name: "Old roommate".into(),
+            snippet: "Happy new year!".into(),
+            time_ms: now - 30 * 24 * 60 * min,
+            archived: true,
+            ..Default::default()
+        },
+    ];
+    st.open = Some(key.clone());
+    let m = |ago: u64, out: bool, text: &str| signal::Message {
+        time_ms: now - ago * min,
+        outgoing: out,
+        text: text.into(),
+        author: if out { "me".into() } else { "alex".into() },
+        ..Default::default()
+    };
+    let mut tickets = m(48, true, "Yes, two seats in row F. 🎟️");
+    tickets.reactions = vec![("🎉".into(), 1), ("❤️".into(), 1)];
+    let mut drive = m(2, false, "I can drive this time.");
+    drive.reactions = vec![("👍".into(), 1)];
+    drive.mine = Some("👍".into());
+    // A reply, quoting an earlier message.
+    drive.quote = Some(("You".into(), "Yes, two seats in row F. 🎟️".into()));
+    st.messages = vec![
+        m(50, false, "Hey! Did you get the tickets? 😄"),
+        tickets,
+        m(6, true, &format!("Found the trail for Saturday: {SAMPLE_LINK_1}")),
+        m(5, false, "Parking is at www.example.net/lot-b"),
+        m(3, false, "Great. Are we still on for Saturday?"),
+        drive,
+        m(1, true, "😂👍"),
+    ];
+    if sample_google { View::GoogleChat("s1".into()) } else { View::SignalChat(key) }
+}
+
+/// Use the fonts Windows already has (Segoe UI, Consolas) instead of bundling fonts in the app.
+fn use_windows_fonts(ctx: &egui::Context) {
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("Fonts");
+    let mut fonts = egui::FontDefinitions::empty();
+    let mut add = |name: &str, files: &[&str], family: FontFamily| {
+        for f in files {
+            if let Ok(bytes) = std::fs::read(dir.join(f)) {
+                fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.families.entry(family.clone()).or_default().push(name.to_owned());
+                return true;
+            }
+        }
+        false
+    };
+    let ui_font = add("ui", &["segoeui.ttf", "arial.ttf", "tahoma.ttf"], FontFamily::Proportional);
+    // Emoji in colour, from the font every Windows 10/11 has.
+    let emoji = add("emoji", &["seguiemj.ttf"], FontFamily::Proportional);
+    add("symbols", &["seguisym.ttf"], FontFamily::Proportional);
+    let mono = add("mono", &["consola.ttf", "cour.ttf"], FontFamily::Monospace);
+    // Semibold reads as modern and calm; full bold only where it's missing.
+    let bold_font = add("bold", &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"], FontFamily::Name("bold".into()));
+    if !mono && ui_font {
+        fonts.families.entry(FontFamily::Monospace).or_default().push("ui".to_owned());
+    }
+    if emoji {
+        fonts.families.entry(FontFamily::Monospace).or_default().push("emoji".to_owned());
+    }
+    if ui_font {
+        let bold_family = fonts.families.entry(FontFamily::Name("bold".into())).or_default();
+        if !bold_font {
+            bold_family.push("ui".to_owned());
+        }
+        if emoji {
+            bold_family.push("emoji".to_owned());
+        }
+        bold_family.push("symbols".to_owned());
+        ctx.set_fonts(fonts);
+        BOLD_FONT.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn run(args: Args) -> i32 {
+    let (rgba, size) = crate::icon_rgba();
+    let quiet = args.screenshot.is_some();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([760.0, 460.0])
+        .with_icon(egui::IconData { rgba, width: size, height: size });
+    if quiet {
+        // Checks open quietly: no focus, and behind the person's other windows.
+        viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
+    }
+
+    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
+
+    let result = eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| {
+            use_windows_fonts(&cc.egui_ctx);
+            Ok(Box::new(DeskApp::new(&cc.egui_ctx, args)))
+        }),
+    );
+    if result.is_ok() { 0 } else { 1 }
+}

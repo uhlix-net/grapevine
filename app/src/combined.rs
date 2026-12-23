@@ -1,0 +1,327 @@
+//! The one chat list: Google Messages chats (read from the page) and Signal chats, newest
+//! first. Google only shows times as text ("10:42 AM", "Mon", "Dec 3"), so those are turned
+//! into approximate moments for the ordering.
+
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone};
+
+use crate::signal;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Messages,
+    Signal,
+}
+
+/// A Google Messages chat as the page lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoogleChat {
+    pub id: String,
+    pub name: String,
+    pub snippet: String,
+    pub time: String,
+    pub unread: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub source: Source,
+    /// Google conversation id, or Signal chat key.
+    pub key: String,
+    pub name: String,
+    pub snippet: String,
+    pub time_label: String,
+    pub unread: u32,
+    pub group: bool,
+    /// Signal only: archived or muted on this computer.
+    pub archived: bool,
+    pub muted: bool,
+    sort_ms: i64,
+}
+
+/// Reads the page's report: records split by \x1e, fields by \x1f (id, name, snippet, time, unread).
+pub fn parse_google_report(body: &str) -> Vec<GoogleChat> {
+    body.split('\x1e')
+        .filter_map(|rec| {
+            let f: Vec<&str> = rec.split('\x1f').collect();
+            if f.len() < 5 || f[0].is_empty() || f[1].trim().is_empty() {
+                return None;
+            }
+            Some(GoogleChat {
+                id: f[0].to_owned(),
+                name: f[1].trim().to_owned(),
+                snippet: f[2].trim().to_owned(),
+                time: f[3].trim().to_owned(),
+                unread: f[4] == "1",
+            })
+        })
+        .collect()
+}
+
+/// One line of an open Google conversation: a message, or a date line between messages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GoogleItem {
+    pub divider: bool,
+    pub outgoing: bool,
+    /// In group chats, who sent it.
+    pub sender: String,
+    pub text: String,
+    /// Google's own time text ("9:45 AM"), when the page shows one.
+    pub time: String,
+    /// "Photo", "Video", "Voice message" or "Attachment" for messages the app can't show.
+    pub media: String,
+    /// The message this one replies to, as the page shows it ("Ann: see you"), if any.
+    pub quote: String,
+    /// How the page names this message, so a reply can find it again after more arrive.
+    pub key: String,
+}
+
+/// The conversation open on the page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GoogleConv {
+    pub id: String,
+    /// The page's message list was found (so an empty list really is empty).
+    pub found: bool,
+    pub items: Vec<GoogleItem>,
+}
+
+/// Reads "<id>|<found>|<records>": records split by \x1e, fields by \x1f (kind, sent, sender,
+/// text, time, media, and then optionally the quoted message and the message's key).
+pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
+    let mut parts = body.splitn(3, '|');
+    let id = parts.next()?;
+    let found = parts.next()? == "1";
+    let rest = parts.next().unwrap_or("");
+    if !safe_id(id) {
+        return None;
+    }
+    let items = rest
+        .split('\x1e')
+        .filter_map(|rec| {
+            let f: Vec<&str> = rec.split('\x1f').collect();
+            if f.len() < 6 {
+                return None;
+            }
+            let item = GoogleItem {
+                divider: f[0] == "d",
+                outgoing: f[1] == "1",
+                sender: f[2].trim().to_owned(),
+                text: f[3].trim().to_owned(),
+                time: f[4].trim().to_owned(),
+                media: f[5].trim().to_owned(),
+                quote: f.get(6).map(|q| q.trim().to_owned()).unwrap_or_default(),
+                key: f.get(7).map(|k| k.trim().to_owned()).filter(|k| safe_key(k)).unwrap_or_default(),
+            };
+            (matches!(f[0], "d" | "m") && !(item.text.is_empty() && item.media.is_empty())).then_some(item)
+        })
+        .collect();
+    Some(GoogleConv { id: id.to_owned(), found, items })
+}
+
+/// Google's conversation ids are plain letters, digits, '-' and '_'; anything else is refused
+/// before it's put into a script or address.
+pub fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() < 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A message key from the page is only kept if it's plain enough to hand back to a script.
+fn safe_key(k: &str) -> bool {
+    k.len() < 120 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
+pub fn merge(google: &[GoogleChat], signal: &[signal::Chat], now: DateTime<Local>) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(google.len() + signal.len());
+    // Google's own order is right; a time that can't be read takes the one above it.
+    let mut above = now.timestamp_millis();
+    for g in google {
+        let t = parse_google_time(&g.time, now).map(|t| t.min(above)).unwrap_or(above);
+        above = t;
+        rows.push(Row {
+            source: Source::Messages,
+            key: g.id.clone(),
+            name: g.name.clone(),
+            snippet: g.snippet.clone(),
+            time_label: g.time.clone(),
+            unread: u32::from(g.unread),
+            group: false,
+            archived: false,
+            muted: false,
+            sort_ms: t,
+        });
+    }
+    for s in signal {
+        rows.push(Row {
+            source: Source::Signal,
+            key: s.key.clone(),
+            name: s.name.clone(),
+            snippet: s.snippet.clone(),
+            time_label: time_label(s.time_ms as i64, now),
+            unread: s.unread,
+            group: s.group,
+            archived: s.archived,
+            muted: s.muted,
+            sort_ms: s.time_ms as i64,
+        });
+    }
+    rows.sort_by(|a, b| b.sort_ms.cmp(&a.sort_ms));
+    rows
+}
+
+/// A short time like Google shows: "10:42 AM" today, "Mon" this week, "Dec 3" earlier,
+/// "12/3/24" before this year.
+pub fn time_label(ms: i64, now: DateTime<Local>) -> String {
+    let Some(t) = Local.timestamp_millis_opt(ms).single() else { return String::new() };
+    let days = (now.date_naive() - t.date_naive()).num_days();
+    if days <= 0 {
+        t.format("%-I:%M %p").to_string()
+    } else if days < 7 {
+        t.format("%a").to_string()
+    } else if t.year() == now.year() {
+        t.format("%b %-d").to_string()
+    } else {
+        t.format("%-m/%-d/%y").to_string()
+    }
+}
+
+fn at(date: NaiveDate, time: NaiveTime) -> Option<i64> {
+    Local.from_local_datetime(&date.and_time(time)).earliest().map(|d| d.timestamp_millis())
+}
+
+/// Turns Google's time text into an approximate moment (milliseconds since 1970).
+pub fn parse_google_time(text: &str, now: DateTime<Local>) -> Option<i64> {
+    let s = text.trim().trim_start_matches('·').trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let now_ms = now.timestamp_millis();
+    let noon = NaiveTime::from_hms_opt(12, 0, 0)?;
+    if s == "now" || s == "just now" {
+        return Some(now_ms);
+    }
+    // "5 min", "5 mins", "2 hr", "3 hours"
+    let mut parts = s.split_whitespace();
+    if let (Some(n), Some(unit)) = (parts.next(), parts.next()) {
+        if let Ok(n) = n.parse::<i64>() {
+            if unit.starts_with("min") {
+                return Some(now_ms - n * 60_000);
+            }
+            if unit.starts_with("hr") || unit.starts_with("hour") {
+                return Some(now_ms - n * 3_600_000);
+            }
+        }
+    }
+    // "10:42 am", "22:15"
+    for fmt in ["%I:%M %p", "%I:%M%p", "%H:%M"] {
+        if let Ok(t) = NaiveTime::parse_from_str(&s, fmt) {
+            let mut d = now.date_naive();
+            if t > now.time() + Duration::minutes(5) {
+                d = d.pred_opt()?;
+            }
+            return at(d, t);
+        }
+    }
+    if s == "yesterday" {
+        return at(now.date_naive().pred_opt()?, noon);
+    }
+    let weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    if let Some(i) = weekdays.iter().position(|w| s.starts_with(w)) {
+        if s.len() <= 9 && s.chars().all(|c| c.is_ascii_alphabetic()) {
+            let today = now.weekday().num_days_from_monday() as i64;
+            let mut back = (today - i as i64).rem_euclid(7);
+            if back == 0 {
+                back = 7;
+            }
+            return at(now.date_naive() - Duration::days(back), noon);
+        }
+    }
+    // "dec 3", "3 dec"
+    let year = now.year();
+    for fmt in ["%b %d %Y", "%d %b %Y", "%B %d %Y", "%d %B %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&format!("{s} {year}"), fmt) {
+            let d = if d > now.date_naive() { d.with_year(year - 1)? } else { d };
+            return at(d, noon);
+        }
+    }
+    // "12/3/24", "12/3/2024", "dec 3, 2023"
+    for fmt in ["%m/%d/%y", "%m/%d/%Y", "%b %d, %Y", "%d/%m/%Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(&s, fmt) {
+            return at(d, noon);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime<Local> {
+        // Wednesday 2026-12-23 15:00 local
+        Local.with_ymd_and_hms(2026, 12, 23, 15, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn google_times_order() {
+        let n = now();
+        let t = |s: &str| parse_google_time(s, n).unwrap_or_else(|| panic!("{s}"));
+        assert_eq!(t("Now"), n.timestamp_millis());
+        assert!(t("5 min") > t("2:30 PM"));
+        assert!(t("2:30 PM") > t("Yesterday"));
+        assert!(t("Yesterday") > t("Mon"));
+        assert!(t("Mon") > t("Dec 3"));
+        assert!(t("Dec 3") > t("11/30/25"));
+        assert_eq!(t("Dec 31"), at(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(), NaiveTime::from_hms_opt(12, 0, 0).unwrap()).unwrap());
+        assert!(parse_google_time("", n).is_none());
+        assert!(parse_google_time("Draft", n).is_none());
+    }
+
+    #[test]
+    fn merged_newest_first() {
+        let n = now();
+        let g = vec![
+            GoogleChat { id: "a".into(), name: "Ann".into(), snippet: "hi".into(), time: "2:50 PM".into(), unread: true },
+            GoogleChat { id: "b".into(), name: "Bob".into(), snippet: "yo".into(), time: "Mon".into(), unread: false },
+        ];
+        let s = vec![signal::Chat {
+            key: "c:x".into(),
+            name: "Cat".into(),
+            snippet: "hey".into(),
+            time_ms: (n - Duration::hours(3)).timestamp_millis() as u64,
+            ..Default::default()
+        }];
+        let rows = merge(&g, &s, n);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Ann", "Cat", "Bob"]);
+        assert_eq!(rows[0].unread, 1);
+        assert_eq!(rows[1].source, Source::Signal);
+    }
+
+    #[test]
+    fn report_parsing_and_ids() {
+        let chats = parse_google_report("a1\x1fAnn\x1fhi\x1f2:50 PM\x1f1\x1e\x1f\x1f\x1f\x1f0\x1eb2\x1fBob\x1f\x1fMon\x1f0");
+        assert_eq!(chats.len(), 2);
+        assert!(chats[0].unread && !chats[1].unread);
+        assert!(safe_id("abc-123_X"));
+        assert!(!safe_id("a'b") && !safe_id(""));
+    }
+
+    #[test]
+    fn conversation_report() {
+        let c = parse_google_messages(
+            "c1|1|d\x1f0\x1f\x1fToday\x1f\x1f\x1em\x1f0\x1fAnn\x1fHi | there\nsecond line\x1f9:45 AM\x1f\x1em\x1f1\x1f\x1f\x1f\x1fPhoto\x1em\x1f1\x1f\x1f\x1f\x1f\x1ebad",
+        )
+        .unwrap();
+        assert_eq!(c.id, "c1");
+        assert!(c.found);
+        assert_eq!(c.items.len(), 3);
+        assert!(c.items[0].divider && c.items[0].text == "Today");
+        assert_eq!(c.items[1].text, "Hi | there\nsecond line");
+        assert!(!c.items[1].outgoing && c.items[1].sender == "Ann" && c.items[1].time == "9:45 AM");
+        assert!(c.items[2].outgoing && c.items[2].media == "Photo");
+        assert!(!parse_google_messages("x1|0|").unwrap().found);
+        // Newer reports add the quoted message and the message's key.
+        let r = parse_google_messages("c1|1|m\x1f1\x1f\x1fSure\x1f9:46 AM\x1f\x1fAnn: Lunch?\x1fmsg-42\x1em\x1f0\x1f\x1fx\x1f\x1f\x1f\x1fbad key'").unwrap();
+        assert_eq!((r.items[0].quote.as_str(), r.items[0].key.as_str()), ("Ann: Lunch?", "msg-42"));
+        assert_eq!(r.items[1].key, "");
+        assert!(parse_google_messages("bad'id|1|").is_none());
+    }
+}

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>sms-desk</id>
+  <name>SMS Desk</name>
+  <summary>Small native desktop window for Google Messages for Web</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Shows Google Messages for Web in its own small window using the system's WebKitGTK engine, without bundling a browser.</p>
+  </description>
+  <launchable type="desktop-id">sms-desk.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+  </categories>
+</component>

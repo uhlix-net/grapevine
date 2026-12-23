@@ -1,0 +1,1145 @@
+//! Signal, connected as a linked device of the person's phone (the way Signal Desktop is),
+//! using the presage library. It runs on its own thread with its own small async runtime;
+//! the window reads `State` and sends `Command`s.
+//!
+//! Everything is kept in an encrypted database under %LOCALAPPDATA%\Grapevine\Signal. Its key
+//! is protected with Windows' own per-user encryption (DPAPI), like browsers protect logins.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+use futures::{channel::oneshot, future, pin_mut, StreamExt};
+use presage::libsignal_service::configuration::SignalServers;
+use presage::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
+use presage::libsignal_service::proto::data_message::{Quote, Reaction};
+use presage::libsignal_service::proto::Preview;
+use presage::libsignal_service::sender::AttachmentSpec;
+use presage::libsignal_service::proto::sync_message::{Content as SyncContent, Sent};
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::manager::Registered;
+use presage::model::identity::OnNewIdentity;
+use presage::model::messages::Received;
+use presage::proto::{EditMessage, SyncMessage};
+use presage::store::{ContentExt, ContentsStore, MessagesQueryParams, StateStore, Thread};
+use presage::Manager;
+use presage_store_sqlite::SqliteStore;
+use tokio::sync::mpsc;
+
+type Mgr = Manager<SqliteStore, Registered>;
+
+const DEVICE_NAME: &str = "Grapevine (Windows)";
+
+/// Where Signal stands, as the window shows it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Link {
+    /// Opening the database.
+    #[default]
+    Starting,
+    /// Not linked to a phone yet.
+    NotLinked,
+    /// Asking the servers for a linking code.
+    Requesting,
+    /// Showing this linking address as a QR code for the phone to scan.
+    Scan(String),
+    /// Scanned; finishing the link.
+    Finishing,
+    /// Linked and receiving.
+    Ready,
+    /// Something went wrong; the text says what.
+    Failed(String),
+    /// Not started (screenshot checks).
+    Off,
+    /// Turned off in Options: not running, but still linked.
+    Disabled,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Chat {
+    /// "c:<service id>" for a person, "g:<hex>" for a group.
+    pub key: String,
+    pub name: String,
+    pub snippet: String,
+    pub time_ms: u64,
+    pub unread: u32,
+    pub group: bool,
+    /// Archived on this computer: kept out of the main list until a new message arrives.
+    pub archived: bool,
+    /// Muted on this computer: no taskbar flash and not counted in the window title.
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    pub time_ms: u64,
+    pub outgoing: bool,
+    /// Who wrote it (groups only; empty otherwise).
+    pub sender: String,
+    pub text: String,
+    /// Emoji reactions to it, with how many people chose each, in the order they came.
+    pub reactions: Vec<(String, u32)>,
+    /// This account's own reaction to it, if any.
+    pub mine: Option<String>,
+    /// Who wrote it (their Signal id), needed to react to it.
+    pub author: String,
+    /// The message this one replies to: (who wrote it, its text).
+    pub quote: Option<(String, String)>,
+    /// The link preview the message came with (from the sender's app; its picture isn't fetched).
+    pub link: Option<LinkInfo>,
+}
+
+/// A link preview as a Signal message carries it.
+#[derive(Clone, Debug, Default)]
+pub struct LinkInfo {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// The message a reply quotes.
+#[derive(Clone, Debug)]
+pub struct QuoteRef {
+    /// When it was sent (Signal's id for a message).
+    pub target_ms: u64,
+    /// Who wrote it (their Signal id).
+    pub author: String,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub link: Link,
+    pub chats: Vec<Chat>,
+    /// The chat whose messages are in `messages`.
+    pub open: Option<String>,
+    pub messages: Vec<Message>,
+    /// A short note for the person (a message that couldn't be sent, a lost connection).
+    pub notice: Option<String>,
+    /// Counts every incoming message, so the window can flash when one arrives.
+    pub incoming: u64,
+    /// Fetching messages that arrived while the app was closed.
+    pub catching_up: bool,
+}
+
+pub enum Command {
+    /// Start linking to a phone (shows a QR code).
+    Link,
+    /// Show this chat's messages (None closes it) and mark it read.
+    Open(Option<String>),
+    /// Send a text, optionally as a reply quoting another message, with its link's preview.
+    Send { key: String, text: String, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
+    /// React to a message with an emoji (`remove` takes this account's reaction back).
+    React { key: String, author: String, target_ms: u64, emoji: String, remove: bool },
+    /// Delete this chat's messages from this computer.
+    Delete { key: String },
+    /// Archive (or unarchive) a chat on this computer.
+    Archive { key: String, on: bool },
+    /// Mute (or unmute) a chat on this computer.
+    Mute { key: String, on: bool },
+    /// Mark a chat unread (or read) on this computer.
+    MarkUnread { key: String, on: bool },
+    /// Unlink this computer from the phone and forget everything.
+    Unlink,
+}
+
+/// What this computer remembers about chats besides the messages themselves:
+/// which chats were seen, archived and muted, and unread counts.
+struct Saved {
+    dir: PathBuf,
+    seen: HashSet<String>,
+    archived: HashSet<String>,
+    muted: HashSet<String>,
+    unread: HashMap<String, u32>,
+}
+
+impl Saved {
+    fn load(dir: &Path) -> Self {
+        let mut s = Saved {
+            dir: dir.to_owned(),
+            seen: load_seen(&dir.join("threads.txt")),
+            archived: HashSet::new(),
+            muted: HashSet::new(),
+            unread: HashMap::new(),
+        };
+        if let Ok(text) = std::fs::read_to_string(dir.join("chat-settings.txt")) {
+            for line in text.lines() {
+                let mut parts = line.split(' ');
+                let (Some(kind), Some(key)) = (parts.next(), parts.next()) else { continue };
+                if thread_from_key(key).is_none() {
+                    continue;
+                }
+                match kind {
+                    "archived" => {
+                        s.archived.insert(key.to_owned());
+                    }
+                    "muted" => {
+                        s.muted.insert(key.to_owned());
+                    }
+                    "unread" => {
+                        let n = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1u32);
+                        if n > 0 {
+                            s.unread.insert(key.to_owned(), n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let mut lines: Vec<String> = Vec::new();
+        lines.extend(self.archived.iter().map(|k| format!("archived {k}")));
+        lines.extend(self.muted.iter().map(|k| format!("muted {k}")));
+        lines.extend(self.unread.iter().filter(|(_, n)| **n > 0).map(|(k, n)| format!("unread {k} {n}")));
+        lines.sort_unstable();
+        let _ = std::fs::write(self.dir.join("chat-settings.txt"), lines.join("\n"));
+    }
+
+    fn save_seen(&self) {
+        save_seen(&self.dir.join("threads.txt"), &self.seen);
+    }
+}
+
+pub struct SignalHandle {
+    pub state: Arc<Mutex<State>>,
+    tx: Option<mpsc::UnboundedSender<Command>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SignalHandle {
+    pub fn start(dir: PathBuf, ctx: egui::Context) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ui = Ui { state: state.clone(), ctx };
+        let spawned = std::thread::Builder::new()
+            .name("signal".into())
+            // Signal's encryption code needs far more stack than Windows' 1 MB default.
+            .stack_size(32 << 20)
+            .spawn(move || {
+                // A failure deep inside the Signal libraries must never take the Messages
+                // window down with it: catch it here and show it instead.
+                let ui_after = ui.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => rt,
+                        Err(e) => return ui.set_link(Link::Failed(e.to_string())),
+                    };
+                    let local = tokio::task::LocalSet::new();
+                    local.block_on(&rt, worker(dir, ui, rx));
+                }));
+                if outcome.is_err() {
+                    ui_after.set_link(Link::Failed(
+                        "Signal stopped unexpectedly. Messages still works; restart the app to try Signal again.".into(),
+                    ));
+                }
+            });
+        let thread = match spawned {
+            Ok(t) => Some(t),
+            Err(e) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).link = Link::Failed(e.to_string());
+                None
+            }
+        };
+        Self { state, tx: Some(tx), thread }
+    }
+
+    /// Not running: `Link::Off` for screenshot checks (nothing is read or written),
+    /// `Link::Disabled` when turned off in Options, `Link::Starting` while restarting.
+    pub fn idle(link: Link) -> Self {
+        Self { state: Arc::new(Mutex::new(State { link, ..Default::default() })), tx: None, thread: None }
+    }
+
+    /// For screenshot checks: Signal stays off and nothing is read or written.
+    pub fn off() -> Self {
+        Self::idle(Link::Off)
+    }
+
+    /// Asks the worker to stop: it finishes what it's doing, closes the database and ends.
+    /// The pairing and messages stay on this computer.
+    pub fn stop(&mut self) {
+        self.tx = None;
+    }
+
+    /// The worker has ended (or never ran), so its database is free to open again.
+    pub fn finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// The current state (still readable even if the Signal thread failed mid-update).
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn send(&self, cmd: Command) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+/// The worker's way to update the window.
+#[derive(Clone)]
+struct Ui {
+    state: Arc<Mutex<State>>,
+    ctx: egui::Context,
+}
+
+impl Ui {
+    fn update(&self, f: impl FnOnce(&mut State)) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut s);
+        drop(s);
+        self.ctx.request_repaint();
+    }
+    fn set_link(&self, link: Link) {
+        self.update(|s| s.link = link);
+    }
+    fn notice(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.update(|s| s.notice = Some(text));
+    }
+}
+
+async fn worker(dir: PathBuf, ui: Ui, mut rx: mpsc::UnboundedReceiver<Command>) {
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return ui.set_link(Link::Failed(format!("Couldn't create the Signal folder: {e}")));
+    }
+    let pass = match secret::passphrase(&dir) {
+        Ok(p) => p,
+        Err(e) => return ui.set_link(Link::Failed(format!("Couldn't unlock the Signal database key: {e}"))),
+    };
+    let db = dir.join("signal.db3");
+    let store = match SqliteStore::open_with_passphrase(&db.to_string_lossy(), Some(&pass), OnNewIdentity::Trust).await {
+        Ok(s) => s,
+        Err(e) => return ui.set_link(Link::Failed(format!("Couldn't open the Signal database: {e}"))),
+    };
+
+    let mut last_error: Option<String> = None;
+    loop {
+        let manager = match Manager::load_registered(store.clone()).await {
+            Ok(m) => m,
+            Err(_) => {
+                ui.set_link(match last_error.take() {
+                    Some(e) => Link::Failed(e),
+                    None => Link::NotLinked,
+                });
+                // Wait until the person asks to link.
+                loop {
+                    match rx.recv().await {
+                        Some(Command::Link) => break,
+                        Some(_) => {}
+                        None => return,
+                    }
+                }
+                ui.update(|s| {
+                    s.link = Link::Requesting;
+                    s.notice = None;
+                });
+                // Linking waits on the phone; stop at once if the window turns Signal off (or
+                // starts it over) meanwhile. Nothing is kept until linking finishes.
+                let linking = link(store.clone(), &ui);
+                pin_mut!(linking);
+                let result = loop {
+                    tokio::select! {
+                        r = &mut linking => break Some(r),
+                        cmd = rx.recv() => if cmd.is_none() { break None },
+                    }
+                };
+                match result {
+                    None => return,
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
+                        last_error = Some(format!("Linking didn't finish: {e}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        ui.set_link(Link::Ready);
+        match run(manager, &ui, &mut rx, &dir).await {
+            Ended::WindowClosed => return,
+            Ended::Unlinked => {
+                ui.update(|s| {
+                    s.chats.clear();
+                    s.messages.clear();
+                    s.open = None;
+                    s.notice = None;
+                });
+            }
+        }
+    }
+}
+
+async fn link(store: SqliteStore, ui: &Ui) -> Result<Mgr, String> {
+    let (tx, rx) = oneshot::channel();
+    let show = async {
+        if let Ok(url) = rx.await {
+            ui.set_link(Link::Scan(ToString::to_string(&url)));
+        }
+    };
+    let (result, _) =
+        future::join(Manager::link_secondary_device(store, SignalServers::Production, DEVICE_NAME.into(), tx), show).await;
+    ui.set_link(Link::Finishing);
+    result.map_err(|e| e.to_string())
+}
+
+enum Ended {
+    WindowClosed,
+    Unlinked,
+}
+
+/// Linked: receive messages, keep the chat list current and carry out the window's commands.
+async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, dir: &Path) -> Ended {
+    let me = manager.registration_data().service_ids.aci;
+    let mut saved = Saved::load(dir);
+    let mut open: Option<String> = None;
+    let dirty = Rc::new(Cell::new(true));
+    let names = Rc::new(RefCell::new(Names::default()));
+
+    // Right after linking the contact list may still be empty: fetch it from Signal's
+    // storage service (where the phone keeps contacts and groups).
+    let no_contacts = manager.store().contacts().await.map(|mut it| it.next().is_none()).unwrap_or(true);
+    if no_contacts {
+        let m = manager.clone();
+        let d = dirty.clone();
+        tokio::task::spawn_local(async move {
+            let _ = m.sync_from_storage_service().await;
+            d.set(true);
+        });
+    }
+
+    let mut sender = manager.clone();
+    let mut tick = tokio::time::interval(Duration::from_millis(700));
+    let mut retry_wait = Duration::from_secs(2);
+
+    loop {
+        let mut receiver = manager.clone();
+        ui.update(|s| s.catching_up = true);
+        let stream = match receiver.receive_messages().await {
+            Ok(stream) => {
+                retry_wait = Duration::from_secs(2);
+                ui.update(|s| {
+                    if s.notice.as_deref().is_some_and(|n| n.starts_with("Signal connection")) {
+                        s.notice = None;
+                    }
+                });
+                Some(stream)
+            }
+            Err(e) => {
+                ui.update(|s| {
+                    s.catching_up = false;
+                    s.notice = Some(format!("Signal connection problem, retrying: {e}"));
+                });
+                None
+            }
+        };
+
+        if let Some(stream) = stream {
+            pin_mut!(stream);
+            loop {
+                tokio::select! {
+                    item = stream.next() => match item {
+                        Some(Received::Content(content)) => {
+                            let Ok(thread) = Thread::try_from(&*content) else { continue };
+                            let Some((_, outgoing)) = text_of(&content, &me) else {
+                                // A reaction: show it on the open chat's message.
+                                if reaction_of(&content).is_some() {
+                                    let key = key_of(&thread);
+                                    if open.as_deref() == Some(key.as_str()) {
+                                        load_messages(&manager, &key, &me, &names, ui).await;
+                                    }
+                                }
+                                continue;
+                            };
+                            let key = key_of(&thread);
+                            if saved.seen.insert(key.clone()) {
+                                saved.save_seen();
+                            }
+                            if !outgoing {
+                                let muted = saved.muted.contains(&key);
+                                let mut changed = false;
+                                if open.as_deref() != Some(key.as_str()) {
+                                    *saved.unread.entry(key.clone()).or_default() += 1;
+                                    changed = true;
+                                }
+                                // A new message brings an archived chat back (unless it's muted).
+                                if !muted && saved.archived.remove(&key) {
+                                    changed = true;
+                                }
+                                if changed {
+                                    saved.save();
+                                }
+                                if !muted {
+                                    ui.update(|s| s.incoming += 1);
+                                }
+                            }
+                            if open.as_deref() == Some(key.as_str()) {
+                                load_messages(&manager, &key, &me, &names, ui).await;
+                            }
+                            dirty.set(true);
+                        }
+                        Some(Received::QueueEmpty) => {
+                            ui.update(|s| s.catching_up = false);
+                            dirty.set(true);
+                        }
+                        Some(Received::DecryptionError(_)) => {}
+                        None => break, // connection closed; reconnect below
+                    },
+                    cmd = rx.recv() => match cmd {
+                        None => return Ended::WindowClosed,
+                        Some(cmd) => {
+                            if handle(cmd, &manager, &mut sender, &mut open, &mut saved, &me, &names, ui, &dirty).await {
+                                return Ended::Unlinked;
+                            }
+                        }
+                    },
+                    _ = tick.tick() => {
+                        if dirty.replace(false) {
+                            refresh_chats(&manager, &saved, &names, ui).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Disconnected: keep serving the window while waiting to reconnect.
+        ui.update(|s| s.catching_up = false);
+        let wake = tokio::time::sleep(retry_wait);
+        pin_mut!(wake);
+        retry_wait = (retry_wait * 2).min(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = &mut wake => break,
+                cmd = rx.recv() => match cmd {
+                    None => return Ended::WindowClosed,
+                    Some(cmd) => {
+                        if handle(cmd, &manager, &mut sender, &mut open, &mut saved, &me, &names, ui, &dirty).await {
+                            return Ended::Unlinked;
+                        }
+                    }
+                },
+                _ = tick.tick() => {
+                    if dirty.replace(false) {
+                        refresh_chats(&manager, &saved, &names, ui).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Carries out one window command. Returns true when this computer was unlinked.
+#[allow(clippy::too_many_arguments)]
+async fn handle(
+    cmd: Command,
+    manager: &Mgr,
+    sender: &mut Mgr,
+    open: &mut Option<String>,
+    saved: &mut Saved,
+    me: &uuid_type::Uuid,
+    names: &Rc<RefCell<Names>>,
+    ui: &Ui,
+    dirty: &Rc<Cell<bool>>,
+) -> bool {
+    match cmd {
+        Command::Link => {}
+        Command::Open(key) => {
+            *open = key.clone();
+            match key {
+                Some(key) => {
+                    if saved.unread.remove(&key).is_some() {
+                        saved.save();
+                    }
+                    ui.update(|s| s.notice = None);
+                    load_messages(manager, &key, me, names, ui).await;
+                }
+                None => ui.update(|s| {
+                    s.open = None;
+                    s.messages.clear();
+                }),
+            }
+            dirty.set(true);
+        }
+        Command::Send { key, text, quote, preview } => {
+            let unquotable = quote.as_ref().is_some_and(|q| uuid_type::Uuid::parse_str(&q.author).is_err());
+            match send_text(sender, &key, text, quote, preview).await {
+                Err(e) => ui.notice(format!("Couldn't send: {e}")),
+                Ok(()) if unquotable => ui.notice("Sent without the quote: Signal couldn't name who wrote that message."),
+                Ok(()) => {}
+            }
+            if open.as_deref() == Some(key.as_str()) {
+                load_messages(manager, &key, me, names, ui).await;
+            }
+            dirty.set(true);
+        }
+        Command::React { key, author, target_ms, emoji, remove } => {
+            let ts = now_ms();
+            let msg = DataMessage {
+                reaction: Some(Reaction {
+                    emoji: Some(emoji),
+                    remove: Some(remove),
+                    target_author_aci: Some(author),
+                    target_sent_timestamp: Some(target_ms),
+                    ..Default::default()
+                }),
+                timestamp: Some(ts),
+                ..Default::default()
+            };
+            if let Err(e) = send_data(sender, &key, msg, ts).await {
+                ui.notice(format!("Couldn't send the reaction: {e}"));
+            }
+            if open.as_deref() == Some(key.as_str()) {
+                load_messages(manager, &key, me, names, ui).await;
+            }
+        }
+        Command::Delete { key } => {
+            if let Some(thread) = thread_from_key(&key) {
+                let mut store = manager.store().clone();
+                if let Err(e) = store.clear_thread(&thread).await {
+                    ui.notice(format!("Couldn't delete the chat: {e}"));
+                }
+            }
+            if saved.seen.remove(&key) {
+                saved.save_seen();
+            }
+            saved.unread.remove(&key);
+            saved.archived.remove(&key);
+            saved.muted.remove(&key);
+            saved.save();
+            if open.as_deref() == Some(key.as_str()) {
+                *open = None;
+                ui.update(|s| {
+                    s.open = None;
+                    s.messages.clear();
+                });
+            }
+            dirty.set(true);
+        }
+        Command::Archive { key, on } => {
+            if on {
+                saved.archived.insert(key);
+            } else {
+                saved.archived.remove(&key);
+            }
+            saved.save();
+            dirty.set(true);
+        }
+        Command::Mute { key, on } => {
+            if on {
+                saved.muted.insert(key);
+            } else {
+                saved.muted.remove(&key);
+            }
+            saved.save();
+            dirty.set(true);
+        }
+        Command::MarkUnread { key, on } => {
+            if on {
+                let n = saved.unread.entry(key).or_default();
+                *n = (*n).max(1);
+            } else {
+                saved.unread.remove(&key);
+            }
+            saved.save();
+            dirty.set(true);
+        }
+        Command::Unlink => {
+            let _ = manager.unlink_self().await;
+            let mut store = manager.store().clone();
+            let _ = store.clear_registration().await;
+            let _ = store.clear_contents().await;
+            // Starting over: this computer's own chat settings go too.
+            saved.seen.clear();
+            saved.archived.clear();
+            saved.muted.clear();
+            saved.unread.clear();
+            saved.save();
+            saved.save_seen();
+            return true;
+        }
+    }
+    false
+}
+
+/// presage's uuid type, named once here.
+mod uuid_type {
+    pub use presage::libsignal_service::prelude::Uuid;
+}
+
+/// Contact names and phone numbers, looked up once per refresh.
+#[derive(Default)]
+struct Names {
+    by_uuid: HashMap<uuid_type::Uuid, String>,
+}
+
+impl Names {
+    async fn reload(&mut self, manager: &Mgr) {
+        self.by_uuid.clear();
+        if let Ok(contacts) = manager.store().contacts().await {
+            for c in contacts.flatten() {
+                let name = if !c.name.trim().is_empty() {
+                    c.name.trim().to_owned()
+                } else if let Some(p) = &c.phone_number {
+                    p.to_string()
+                } else {
+                    String::new()
+                };
+                if !name.is_empty() {
+                    self.by_uuid.insert(c.uuid, name);
+                }
+            }
+        }
+    }
+
+    /// A person's name: their contact name, else the name on their Signal profile.
+    async fn person(&mut self, manager: &Mgr, id: &ServiceId) -> String {
+        let uuid = id.raw_uuid();
+        if let Some(n) = self.by_uuid.get(&uuid) {
+            return n.clone();
+        }
+        let store = manager.store();
+        if let Ok(Some(key)) = store.profile_key(id).await {
+            if let Ok(Some(profile)) = store.profile(uuid, key).await {
+                if let Some(name) = profile.name {
+                    let full = match name.family_name {
+                        Some(f) if !f.is_empty() => format!("{} {}", name.given_name, f),
+                        _ => name.given_name,
+                    };
+                    if !full.trim().is_empty() {
+                        self.by_uuid.insert(uuid, full.clone());
+                        return full;
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+async fn refresh_chats(manager: &Mgr, saved: &Saved, names: &Rc<RefCell<Names>>, ui: &Ui) {
+    let store = manager.store();
+    let me = manager.registration_data().service_ids.aci;
+    let mut names = names.borrow_mut();
+    names.reload(manager).await;
+
+    let mut threads: Vec<Thread> = Vec::new();
+    let mut keys: HashSet<String> = HashSet::new();
+    let mut push = |t: Thread, threads: &mut Vec<Thread>| {
+        if keys.insert(key_of(&t)) {
+            threads.push(t);
+        }
+    };
+    let mut group_titles: HashMap<[u8; 32], String> = HashMap::new();
+    if let Ok(groups) = store.groups().await {
+        for (k, g) in groups.flatten() {
+            group_titles.insert(k, g.title);
+            push(Thread::Group(k), &mut threads);
+        }
+    }
+    let contact_ids: Vec<uuid_type::Uuid> = names.by_uuid.keys().copied().collect();
+    for uuid in contact_ids {
+        push(Thread::Contact(ServiceId::Aci(Aci::from(uuid))), &mut threads);
+    }
+    for key in &saved.seen {
+        if let Some(t) = thread_from_key(key) {
+            push(t, &mut threads);
+        }
+    }
+
+    let mut chats = Vec::new();
+    for thread in threads {
+        let params = MessagesQueryParams::from(..).limit(30);
+        let Ok(messages) = store.messages(&thread, params).await else { continue };
+        let last = messages.flatten().find_map(|c| text_of(&c, &me).map(|(t, out)| (t, out, c.timestamp())));
+        let Some((text, outgoing, time_ms)) = last else { continue };
+        let key = key_of(&thread);
+        let (name, group) = match &thread {
+            Thread::Group(k) => {
+                let t = group_titles.get(k).cloned().unwrap_or_default();
+                (if t.trim().is_empty() { "Signal group".to_owned() } else { t }, true)
+            }
+            Thread::Contact(id) => {
+                let n = names.person(manager, id).await;
+                (if n.is_empty() { "Signal contact".to_owned() } else { n }, false)
+            }
+        };
+        let snippet = if outgoing { format!("You: {text}") } else { text };
+        chats.push(Chat {
+            unread: saved.unread.get(&key).copied().unwrap_or(0),
+            archived: saved.archived.contains(&key),
+            muted: saved.muted.contains(&key),
+            key,
+            name,
+            snippet,
+            time_ms,
+            group,
+        });
+    }
+    chats.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
+    ui.update(|s| s.chats = chats);
+}
+
+async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &Rc<RefCell<Names>>, ui: &Ui) {
+    let Some(thread) = thread_from_key(key) else { return };
+    let group = matches!(thread, Thread::Group(_));
+    let params = MessagesQueryParams::from(..).limit(300);
+    let Ok(iter) = manager.store().messages(&thread, params).await else { return };
+    let contents: Vec<Content> = iter.flatten().collect();
+    // Reactions, oldest first: each person has at most one per message; a removal clears it.
+    let mut reacts: HashMap<u64, Vec<(uuid_type::Uuid, String)>> = HashMap::new();
+    for c in contents.iter().rev() {
+        let Some(r) = reaction_of(c) else { continue };
+        let Some(target) = r.target_sent_timestamp else { continue };
+        let who = c.metadata.sender.raw_uuid();
+        let list = reacts.entry(target).or_default();
+        list.retain(|(u, _)| *u != who);
+        if !r.remove.unwrap_or(false) {
+            if let Some(e) = r.emoji.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                list.push((who, e.to_owned()));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(contents.len());
+    let mut names = names.borrow_mut();
+    for c in contents.iter().rev() {
+        let Some((text, outgoing)) = text_of(c, me) else { continue };
+        let sender = if group && !outgoing { names.person(manager, &c.metadata.sender).await } else { String::new() };
+        let time_ms = c.timestamp();
+        let mut reactions: Vec<(String, u32)> = Vec::new();
+        let mut mine = None;
+        for (who, e) in reacts.get(&time_ms).map(Vec::as_slice).unwrap_or_default() {
+            if who == me {
+                mine = Some(e.clone());
+            }
+            match reactions.iter_mut().find(|(x, _)| x == e) {
+                Some((_, n)) => *n += 1,
+                None => reactions.push((e.clone(), 1)),
+            }
+        }
+        let author = if outgoing { me.to_string() } else { c.metadata.sender.service_id_string() };
+        let quote = match quote_of(c) {
+            Some(q) => {
+                let who_id = q
+                    .author_aci
+                    .as_deref()
+                    .and_then(|s| uuid_type::Uuid::parse_str(s).ok())
+                    .or_else(|| q.author_aci_binary.as_deref().and_then(|b| uuid_type::Uuid::from_slice(b).ok()));
+                let who = match who_id {
+                    Some(u) if u == *me => "You".to_owned(),
+                    Some(u) => names.person(manager, &ServiceId::Aci(Aci::from(u))).await,
+                    None => String::new(),
+                };
+                let text = match q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    Some(t) => t.to_owned(),
+                    None if !q.attachments.is_empty() => "[Attachment]".to_owned(),
+                    None => "Message".to_owned(),
+                };
+                Some((who, text))
+            }
+            None => None,
+        };
+        let link = link_of(c);
+        out.push(Message { time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
+    }
+    let key = key.to_owned();
+    ui.update(|s| {
+        s.open = Some(key);
+        s.messages = out;
+    });
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+async fn send_text(
+    manager: &mut Mgr,
+    key: &str,
+    text: String,
+    quote: Option<QuoteRef>,
+    card: Option<Arc<crate::linkpreview::Card>>,
+) -> Result<(), String> {
+    let ts = now_ms();
+    let quote = quote.and_then(|q| {
+        // Quotes name their author by account id (ACI); a message known only by phone-number
+        // identity (PNI) goes as a plain message.
+        let uuid = uuid_type::Uuid::parse_str(&q.author).ok()?;
+        Some(Quote {
+            id: Some(q.target_ms),
+            author_aci: Some(uuid.to_string()),
+            author_aci_binary: Some(uuid.as_bytes().to_vec()),
+            text: Some(q.text),
+            r#type: Some(0),
+            ..Default::default()
+        })
+    });
+    // The link's preview goes with the message, as Signal's own apps send it (the phone doesn't
+    // fetch previews for messages it receives). Its picture is uploaded like an attachment; if
+    // that fails the preview goes without it.
+    let mut preview = Vec::new();
+    if let Some(c) = card.filter(|c| text.contains(c.url.as_str())) {
+        let mut image = None;
+        if let (Some(file), Some(img)) = (&c.image_file, &c.image) {
+            let spec = AttachmentSpec {
+                content_type: "image/jpeg".into(),
+                length: file.len(),
+                file_name: None,
+                preview: None,
+                voice_note: None,
+                borderless: None,
+                width: Some(img.resolution()[0] as u32),
+                height: Some(img.resolution()[1] as u32),
+                caption: None,
+                blur_hash: None,
+            };
+            image = manager.upload_attachment(spec, file.clone()).await.ok().and_then(Result::ok);
+        }
+        preview.push(Preview {
+            url: Some(c.url.clone()),
+            title: Some(c.title.clone()).filter(|t| !t.is_empty()),
+            description: Some(c.description.clone()).filter(|d| !d.is_empty()),
+            image,
+            date: None,
+        });
+    }
+    let msg = DataMessage { body: Some(text), timestamp: Some(ts), quote, preview, ..Default::default() };
+    send_data(manager, key, msg, ts).await
+}
+
+/// The link preview a message came with, if any.
+fn link_of(c: &Content) -> Option<LinkInfo> {
+    let dm = match &c.body {
+        ContentBody::DataMessage(dm) => dm,
+        ContentBody::EditMessage(EditMessage { data_message: Some(dm), .. }) => dm,
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })),
+            ..
+        }) => dm,
+        _ => return None,
+    };
+    let p = dm.preview.iter().find(|p| p.url.as_deref().is_some_and(|u| u.starts_with("http")))?;
+    Some(LinkInfo {
+        url: p.url.clone().unwrap_or_default(),
+        title: p.title.clone().unwrap_or_default(),
+        description: p.description.clone().unwrap_or_default(),
+    })
+}
+
+/// Sends a message (text or reaction) to a person or a group.
+async fn send_data(manager: &mut Mgr, key: &str, mut msg: DataMessage, ts: u64) -> Result<(), String> {
+    match thread_from_key(key) {
+        Some(Thread::Contact(id)) => manager.send_message(id, msg, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+        Some(Thread::Group(k)) => {
+            let revision = manager.store().group(k).await.ok().flatten().map(|g| g.revision).unwrap_or(0);
+            msg.group_v2 =
+                Some(GroupContextV2 { master_key: Some(k.to_vec()), revision: Some(revision), ..Default::default() });
+            manager.send_message_to_group(&k, msg, ts).await.map(|_| ()).map_err(|e| e.to_string())
+        }
+        None => Err("unknown chat".into()),
+    }
+}
+
+/// The readable text of a message and whether this account sent it; None for things that
+/// aren't chat messages (receipts, typing, calls, reactions...).
+fn text_of(c: &Content, me: &uuid_type::Uuid) -> Option<(String, bool)> {
+    let mine = c.metadata.sender.raw_uuid() == *me;
+    match &c.body {
+        ContentBody::DataMessage(dm) => data_text(dm).map(|t| (t, mine)),
+        ContentBody::EditMessage(EditMessage { data_message: Some(dm), .. }) => {
+            data_text(dm).map(|t| (format!("{t} (edited)"), mine))
+        }
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })),
+            ..
+        }) => data_text(dm).map(|t| (t, true)),
+        _ => None,
+    }
+}
+
+/// The emoji reaction a message carries, if it is one (sent from here, the phone, or others).
+fn reaction_of(c: &Content) -> Option<&Reaction> {
+    match &c.body {
+        ContentBody::DataMessage(dm) => dm.reaction.as_ref(),
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })),
+            ..
+        }) => dm.reaction.as_ref(),
+        _ => None,
+    }
+}
+
+/// The message a message replies to, if it's a reply.
+fn quote_of(c: &Content) -> Option<&Quote> {
+    match &c.body {
+        ContentBody::DataMessage(dm) => dm.quote.as_ref(),
+        ContentBody::EditMessage(EditMessage { data_message: Some(dm), .. }) => dm.quote.as_ref(),
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })),
+            ..
+        }) => dm.quote.as_ref(),
+        _ => None,
+    }
+}
+
+fn data_text(dm: &DataMessage) -> Option<String> {
+    if dm.reaction.is_some() {
+        return None;
+    }
+    if let Some(body) = dm.body.as_deref().filter(|b| !b.trim().is_empty()) {
+        return Some(body.to_owned());
+    }
+    if !dm.attachments.is_empty() {
+        return Some(if dm.attachments.len() == 1 { "[Attachment]".into() } else { format!("[{} attachments]", dm.attachments.len()) });
+    }
+    if dm.sticker.is_some() {
+        return Some("[Sticker]".into());
+    }
+    None
+}
+
+fn key_of(thread: &Thread) -> String {
+    match thread {
+        Thread::Contact(id) => format!("c:{}", id.service_id_string()),
+        Thread::Group(k) => {
+            let mut s = String::with_capacity(66);
+            s.push_str("g:");
+            for b in k {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        }
+    }
+}
+
+fn thread_from_key(key: &str) -> Option<Thread> {
+    if let Some(id) = key.strip_prefix("c:") {
+        return ServiceId::parse_from_service_id_string(id).map(Thread::Contact);
+    }
+    let hex = key.strip_prefix("g:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut k = [0u8; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(Thread::Group(k))
+}
+
+/// Chats seen in this app (including people who aren't in the contact list), one per line.
+fn load_seen(path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().filter(|l| thread_from_key(l).is_some()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn save_seen(path: &Path, seen: &HashSet<String>) {
+    let mut lines: Vec<&str> = seen.iter().map(String::as_str).collect();
+    lines.sort_unstable();
+    let _ = std::fs::write(path, lines.join("\n"));
+}
+
+/// The database key, kept in a file that only this Windows user can decrypt (DPAPI).
+mod secret {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG, CRYPT_INTEGER_BLOB,
+    };
+
+    pub fn passphrase(dir: &Path) -> Result<String, String> {
+        let file = dir.join("key.bin");
+        if let Ok(sealed) = std::fs::read(&file) {
+            let plain = unprotect(&sealed)?;
+            return String::from_utf8(plain).map_err(|e| e.to_string());
+        }
+        let mut raw = [0u8; 32];
+        // SAFETY: the buffer is valid for its length; no algorithm handle is needed with
+        // the system-preferred generator.
+        let status = unsafe {
+            BCryptGenRandom(std::ptr::null_mut(), raw.as_mut_ptr(), raw.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if status != 0 {
+            return Err(format!("random generator error {status:#x}"));
+        }
+        let pass: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let sealed = protect(pass.as_bytes())?;
+        std::fs::write(&file, sealed).map_err(|e| e.to_string())?;
+        Ok(pass)
+    }
+
+    fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        crypt(data, true)
+    }
+
+    fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+        crypt(data, false)
+    }
+
+    fn crypt(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        // SAFETY: input points at `data` for the call; Windows allocates output, which is
+        // copied and then released with LocalFree.
+        let ok = unsafe {
+            if seal {
+                CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut output)
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    &mut output,
+                )
+            }
+        };
+        if ok == 0 || output.pbData.is_null() {
+            return Err("Windows data protection refused".into());
+        }
+        // SAFETY: Windows returned cbData valid bytes at pbData.
+        let out = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+        unsafe {
+            LocalFree(output.pbData as _);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_keys_round_trip() {
+        let t = Thread::Group([7u8; 32]);
+        let k = key_of(&t);
+        assert_eq!(thread_from_key(&k), Some(t));
+        assert!(thread_from_key("g:zz").is_none());
+        assert!(thread_from_key("x:1").is_none());
+    }
+
+    #[test]
+    fn chat_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("grapevine-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = key_of(&Thread::Group([3u8; 32]));
+        let mut s = Saved::load(&dir);
+        s.archived.insert(g.clone());
+        s.muted.insert(g.clone());
+        s.unread.insert(g.clone(), 4);
+        s.save();
+        let back = Saved::load(&dir);
+        assert!(back.archived.contains(&g) && back.muted.contains(&g));
+        assert_eq!(back.unread.get(&g), Some(&4));
+        let _ = std::fs::remove_file(dir.join("chat-settings.txt"));
+    }
+}

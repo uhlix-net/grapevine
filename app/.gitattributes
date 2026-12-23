@@ -1,0 +1,14 @@
+# Text files are stored with Unix line endings. The Linux build scripts and package files
+# must keep them even when checked out on Windows, or bash and rpmbuild fail on them.
+* text=auto
+*.sh text eol=lf
+*.spec text eol=lf
+*.desktop text eol=lf
+*.xml text eol=lf
+packaging/** text eol=lf
+
+# Never touched as text.
+*.exe binary
+*.png binary
+*.ico binary
+*.rpm binary

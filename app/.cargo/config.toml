@@ -1,0 +1,9 @@
+# Build settings for the Signal libraries (Windows).
+[env]
+# prost-build compiles Signal's .proto files with this bundled protoc (tools/protoc, from
+# github.com/protocolbuffers/protobuf releases), so nothing has to be installed system-wide.
+PROTOC = { value = "tools/protoc/bin/protoc.exe", relative = true }
+# The SQLCipher build script insists these are set on Windows even though the app uses its
+# Rust crypto (bundled-sqlcipher-custom-crypto) and never links OpenSSL. The folder is empty.
+OPENSSL_LIB_DIR = { value = "tools/no-openssl", relative = true }
+OPENSSL_INCLUDE_DIR = { value = "tools/no-openssl", relative = true }

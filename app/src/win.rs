@@ -1,4 +1,4 @@
-//! Windows window. egui draws the window, the top bar and the one combined chat list.
+//! Windows window. egui draws the window, the sidebar and the combined chat list.
 //! Google Messages is shown on the right by Microsoft Edge WebView2 (the web engine that ships
 //! with Windows 10/11); Signal chats are drawn by the app itself (see signal.rs).
 
@@ -11,19 +11,13 @@ use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
-use crate::combined::{self, GoogleChat, GoogleConv, GoogleItem, Row, Source};
+use crate::combined::{self, ChatFilter, GoogleChat, GoogleConv, GoogleItem, Row, Source};
 use crate::linkpreview::{self, Card, Previews, Shown};
 use crate::protocols::{self, BadgeShape, Enabled};
 use crate::signal::{self, Command, Link, QuoteRef, SignalHandle};
 use crate::theme::{self, Palette};
 use crate::{capture, cdp, parse_unread, shell, Args, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
 
-const BAR_HEIGHT: f32 = 58.0;
-/// The space around and between the window's sections.
-const GAP: f32 = 12.0;
-const CARD_RADIUS: u8 = 12;
-/// The height of a chat list row.
-const ROW_HEIGHT: f32 = 66.0;
 const GREEN: Color32 = Color32::from_rgb(30, 142, 62);
 const AMBER: Color32 = Color32::from_rgb(242, 153, 0);
 const RED: Color32 = Color32::from_rgb(217, 48, 37);
@@ -149,6 +143,8 @@ struct DeskApp {
     signal_incoming: u64,
     view: View,
     filter: String,
+    chat_filter: ChatFilter,
+    compact: bool,
     compose: String,
     focus_compose: bool,
     confirm_unlink: bool,
@@ -186,7 +182,7 @@ struct DeskApp {
     google_fallback: Option<(String, String)>,
     /// `--sample-google`: the made-up Google chat counts as readable.
     sample_google: bool,
-    /// Which chat services are turned on (Options).
+    /// Which chat services are turned on (Settings).
     enabled: Enabled,
     options_open: bool,
     /// A service whose "Start over" is waiting to be confirmed.
@@ -272,6 +268,8 @@ impl DeskApp {
             signal_incoming: 0,
             view,
             filter: String::new(),
+            chat_filter: ChatFilter::All,
+            compact: screenshot.is_none() && theme::compact(),
             compose,
             focus_compose: false,
             confirm_unlink: false,
@@ -625,7 +623,7 @@ impl DeskApp {
         }
     }
 
-    /// A service's light colour and words for the top bar and Options.
+    /// A service's light colour and words for the sidebar and Settings.
     fn status(&self, source: Source, blue: Color32) -> (Color32, String) {
         if !self.is_on(source) {
             return (Color32::GRAY, "off".to_owned());
@@ -672,7 +670,10 @@ impl DeskApp {
     /// Where a service's status chip leads: its sign-in or connection screen.
     fn open_protocol(&mut self, source: Source) {
         match source {
-            Source::Messages => self.show_web(),
+            Source::Messages => {
+                self.page_list_shown = true;
+                self.show_web();
+            }
             Source::Signal => {
                 self.view = View::SignalSetup;
                 self.signal.send(Command::Open(None));
@@ -740,7 +741,14 @@ impl DeskApp {
         theme::palette(self.theme, ctx.theme() == egui::Theme::Dark)
     }
 
-    /// The colour theme picker at the foot of the chat list (it opens upward, over the list).
+    fn set_theme(&mut self, ctx: &egui::Context, choice: usize) {
+        self.theme = choice;
+        theme::apply(ctx, choice);
+        if self.screenshot.is_none() {
+            theme::save(choice);
+        }
+    }
+
     fn theme_picker(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -771,11 +779,10 @@ impl DeskApp {
                     }
                 });
             if choice != self.theme {
-                self.theme = choice;
-                theme::apply(ui.ctx(), choice);
-                if self.screenshot.is_none() {
-                    theme::save(choice);
-                }
+                self.set_theme(ui.ctx(), choice);
+            }
+            if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
+                theme::save_compact(self.compact);
             }
         });
         ui.add_space(6.0);
@@ -848,46 +855,58 @@ impl DeskApp {
         combined::merge(&google, &sig, chrono::Local::now())
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let connected = self.messages_connected();
+    fn sidebar_footer(&mut self, ui: &mut egui::Ui) {
         let blue = ui.visuals().hyperlink_color;
-
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            draw_logo(ui, 24.0);
-            ui.add_space(10.0);
-
-            // One status chip per chat service that's on: grey while starting, amber while it
-            // needs setting up, green when ready, blue with unread messages.
-            let shown: Vec<&protocols::Protocol> = protocols::ALL.iter().filter(|p| self.is_on(p.source)).collect();
-            for p in shown {
-                let (color, text) = self.status(p.source, blue);
-                let short = p.name.split_whitespace().last().unwrap_or(p.name);
-                if status_item(ui, p.source, color, &format!("{short} {text}"))
-                    .on_hover_text(format!("{} connection", p.name))
-                    .clicked()
-                {
-                    self.open_protocol(p.source);
-                }
-                ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 6.0;
+            if ui.button("⚙  Settings").clicked() {
+                self.options_open = true;
+                self.confirm_reset = None;
             }
-
+            let dark = self.palette(ui.ctx()).dark;
+            let (rect, toggle) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+            let center = rect.center();
+            let p = ui.painter();
+            let ink = if toggle.hovered() { blue } else { ui.visuals().weak_text_color() };
+            if dark {
+                p.circle_stroke(center, 4.0, egui::Stroke::new(1.5, ink));
+                for i in 0..8 {
+                    let d = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                    p.line_segment([center + d * 6.0, center + d * 9.0], egui::Stroke::new(1.5, ink));
+                }
+            } else {
+                p.circle_filled(center, 8.0, ink);
+                p.circle_filled(center + egui::vec2(3.5, -3.0), 7.0, self.palette(ui.ctx()).list);
+            }
+            if toggle.on_hover_text(if dark { "Use light theme" } else { "Use dark theme" }).clicked() {
+                self.set_theme(ui.ctx(), if dark { theme::LIGHT } else { theme::DARK });
+            }
+            let labels_fit = ui.available_width() >= 205.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ghost = |s: &str| egui::Button::new(egui::RichText::new(s).size(13.0)).frame(false).min_size(egui::vec2(0.0, 28.0));
-                if ui
-                    .add(ghost("⚙  Options"))
-                    .on_hover_text("Turn chat services on or off, or start one over")
-                    .clicked()
-                {
-                    self.options_open = true;
-                    self.confirm_reset = None;
+                for p in protocols::ALL {
+                    if self.is_on(p.source) {
+                        let (color, status) = self.status(p.source, blue);
+                        let label = if labels_fit { p.name.split_whitespace().last().unwrap_or(p.name) } else { "" };
+                        if status_item(ui, p.source, color, label)
+                            .on_hover_text(format!("{} · {status}", p.name))
+                            .clicked()
+                        {
+                            self.open_protocol(p.source);
+                        }
+                    }
                 }
-                if !self.is_on(Source::Messages) {
-                    return;
-                }
-                ui.add_space(6.0);
-                let on_page = self.view == View::Web;
-                let enabled = self.webview.is_some() && on_page;
+            });
+        });
+    }
+
+    // The embedded browser is the only view where page controls are relevant.
+    fn web_toolbar(&mut self, ui: &mut egui::Ui) {
+        let connected = self.messages_connected();
+        ui.horizontal_centered(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ghost = |s: &str| egui::Button::new(egui::RichText::new(s).size(13.0)).frame(false);
+                let enabled = self.webview.is_some();
                 // Zoom: one rounded group of − 100% +.
                 egui::Frame::new()
                     .fill(ui.visuals().widgets.inactive.weak_bg_fill)
@@ -922,31 +941,53 @@ impl DeskApp {
                         let _ = wv.reload();
                     }
                 }
-                // Signed in, Google's page is only shown when asked for; this closes it again.
-                let close_page = on_page && connected;
-                let (label, tip) = if close_page {
-                    ("Close Google's page", "Back to the app's own chat screen")
-                } else {
-                    ("Full Messages page", "Show Google Messages' own page, with its chat list and menus (settings and more)")
-                };
-                if ui.add_enabled(self.webview.is_some(), ghost(label)).on_hover_text(tip).clicked() {
-                    if close_page {
-                        self.page_list_shown = false;
-                        self.web_requested = false;
-                        match self.open_google_id() {
-                            Some(id) => {
-                                self.view = View::GoogleChat(id);
-                                self.google_opened = Some(Instant::now());
-                                self.focus_compose = true;
-                            }
-                            None => self.go_home(),
+                if connected && !self.page_list_shown && ui.add(ghost("Full Messages page")).clicked() {
+                    self.page_list_shown = true;
+                }
+                if connected && ui.add(ghost("Back to chats")).clicked() {
+                    self.page_list_shown = false;
+                    self.web_requested = false;
+                    match self.open_google_id() {
+                        Some(id) => {
+                            self.view = View::GoogleChat(id);
+                            self.google_opened = Some(Instant::now());
+                            self.focus_compose = true;
                         }
-                    } else {
-                        self.page_list_shown = true;
-                        self.show_web();
+                        None => self.go_home(),
                     }
                 }
             });
+        });
+    }
+
+    fn chat_filters(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use ChatFilter::{All, Service, Unread};
+        if let Service(source) = self.chat_filter {
+            if !self.is_on(source) {
+                self.chat_filter = All;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().button_padding.x = 10.0;
+            for (kind, label) in [
+                (All, "All"), (Unread, "Unread"), (Service(Source::Signal), "Signal"),
+                (Service(Source::Messages), "Messages"),
+            ] {
+                if matches!(kind, Service(source) if !self.is_on(source)) {
+                    continue;
+                }
+                let active = self.chat_filter == kind;
+                let color = if active { pal.accent } else { ui.visuals().weak_text_color() };
+                let mut button = egui::Button::new(egui::RichText::new(label).family(bold()).size(12.5).color(color))
+                    .frame_when_inactive(active).corner_radius(14);
+                if active {
+                    button = button.fill(theme::selected_row(pal));
+                }
+                if ui.add(button).clicked() {
+                    self.chat_filter = kind;
+                }
+            }
         });
     }
 
@@ -963,23 +1004,24 @@ impl DeskApp {
         let pal = self.palette(ui.ctx());
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("Chats").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
+            ui.add_space(5.0);
+            draw_logo(ui, 28.0);
+            ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.is_on(Source::Messages) {
-                    return;
-                }
-                if primary_button(ui, pal, self.webview.is_some(), "+  New chat")
-                    .on_hover_text("Start a new Google Messages chat")
-                    .clicked()
+                if self.is_on(Source::Messages) && primary_button(ui, pal, self.webview.is_some(), "+  New chat")
+                    .on_hover_text("Start a new Google Messages chat").clicked()
                 {
                     self.new_google_chat();
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
         search_field(ui, &mut self.filter);
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        self.chat_filters(ui, pal);
+        ui.add_space(6.0);
 
         // Asking before a Signal chat is deleted.
         if let Some((key, name)) = self.confirm_delete.clone() {
@@ -1020,10 +1062,10 @@ impl DeskApp {
         }
 
         let needle = self.filter.trim().to_lowercase();
-        let matches = |row: &Row| {
-            needle.is_empty() || row.name.to_lowercase().contains(&needle) || row.snippet.to_lowercase().contains(&needle)
-        };
-        let archived_count = rows.iter().filter(|r| r.archived).count();
+        let filter = self.chat_filter;
+        let matches = |row: &Row| filter.matches(row, &needle);
+        let archived_count = rows.iter().filter(|r| r.archived && matches(r)).count();
+        let row_height = if self.compact { 54.0 } else { 68.0 };
         let open_menu = std::mem::take(&mut self.open_sample_menu);
         let mut clicked: Option<Row> = None;
         let mut action: Option<(Row, RowAction)> = None;
@@ -1044,12 +1086,12 @@ impl DeskApp {
                 }
                 first = false;
                 // Rows out of sight only keep their space (every row is the same height).
-                let place = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), ROW_HEIGHT));
+                let place = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_height));
                 if !opens_menu && !ui.is_rect_visible(place) {
                     ui.allocate_space(place.size());
                     return;
                 }
-                let (was_clicked, act) = chat_row(ui, row, selected, pal.list);
+                let (was_clicked, act) = chat_row(ui, row, selected, pal, row_height);
                 if was_clicked {
                     clicked = Some(row.clone());
                 }
@@ -1081,11 +1123,11 @@ impl DeskApp {
             }
 
             ui.add_space(10.0);
-            if shown == 0 && !needle.is_empty() {
-                hint(ui, "No chats match your search.");
+            if shown == 0 && archived_count == 0 && (!needle.is_empty() || filter != ChatFilter::All) {
+                hint(ui, if filter == ChatFilter::Unread && needle.is_empty() { "No unread chats." } else { "No matching chats." });
             }
             if protocols::ALL.iter().all(|p| !self.is_on(p.source)) {
-                if hint_button(ui, "Every chat service is turned off.", "Open Options") {
+                if hint_button(ui, "Every chat service is turned off.", "Open Settings") {
                     self.options_open = true;
                 }
             }
@@ -1126,14 +1168,16 @@ impl DeskApp {
         };
         let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 64.0));
         let typed_lines = self.compose.split('\n').map(|l| 1 + l.chars().count() / 70).sum::<usize>().clamp(1, 5);
-        let compose_h = 72.0
+        let compose_h = 78.0
             + (typed_lines as f32 - 1.0) * 19.0
             + notice_h
             + if self.reply_to.is_some() { 54.0 } else { 0.0 }
             + if self.compose_card().is_some() { 84.0 } else { 0.0 };
         let compose = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - compose_h), rect.max);
         let body = Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), egui::pos2(rect.max.x, compose.min.y));
-        (header, body, compose)
+        // Keep the conversation readable even on a maximized desktop.
+        let inset = ((rect.width() - 840.0) * 0.5).max(0.0);
+        (header, body.shrink2(egui::vec2(inset, 0.0)), compose.shrink2(egui::vec2(inset, 0.0)))
     }
 
     /// The preview shown above the message box: the box's first link's, while it's being
@@ -1259,39 +1303,19 @@ impl DeskApp {
             egui::Frame::new()
                 .fill(v.extreme_bg_color)
                 .stroke(if has_focus { egui::Stroke::new(1.5, pal.accent) } else { line })
-                .corner_radius(22)
-                .inner_margin(egui::Margin::symmetric(6, 5))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        // Emoji picker: opens above the box and stays open for picking several.
-                        let emoji_btn = ui
-                            .add_enabled(
-                                ready,
-                                egui::Button::new(egui::RichText::new("🙂").size(19.0))
-                                    .frame(false)
-                                    .corner_radius(17)
-                                    .min_size(egui::vec2(34.0, 34.0)),
-                            )
-                            .on_hover_text("Emoji");
-                        let mut picked: Option<&str> = None;
-                        egui::Popup::menu(&emoji_btn)
-                            .id(egui::Id::unique("chat-emoji-picker"))
-                            .align(egui::RectAlign::TOP_START)
-                            .align_alternatives(&[egui::RectAlign::TOP_END])
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| picked = emoji_picker(ui));
-                        if let Some(e) = picked {
-                            insert_at_cursor(ui.ctx(), id, &mut self.compose, e);
-                        }
-                        let send_w = 34.0;
+                        let actions_w = 68.0 + 2.0 * ui.spacing().item_spacing.x;
                         let edit = egui::TextEdit::multiline(&mut self.compose)
                             .id(id)
                             .frame(egui::Frame::NONE)
                             .margin(egui::Margin::symmetric(2, 8))
                             .hint_text(hint)
                             .desired_rows(1)
-                            .desired_width(ui.available_width() - send_w - ui.spacing().item_spacing.x)
+                            .desired_width((ui.available_width() - actions_w).max(40.0))
                             .interactive(ready);
                         let resp = ui.add(edit);
                         if self.focus_compose && ready {
@@ -1302,6 +1326,31 @@ impl DeskApp {
                         if ready {
                             let n = self.compose.chars().count();
                             resp.context_menu(|ui| edit_menu(ui, id, n));
+                        }
+                        // Emoji picker: opens above the box and stays open for picking several.
+                        let (face, emoji_btn) = ui.allocate_exact_size(Vec2::splat(34.0), if ready { Sense::click() } else { Sense::hover() });
+                        let c = face.center();
+                        let ink = if emoji_btn.hovered() && ready { pal.accent } else { v.weak_text_color() };
+                        let p = ui.painter();
+                        p.circle_stroke(c, 9.0, egui::Stroke::new(1.5, ink));
+                        for x in [-3.0, 3.0] {
+                            p.circle_filled(c + egui::vec2(x, -2.0), 1.1, ink);
+                        }
+                        let smile = (-4..=4).map(|i| {
+                            let x = i as f32;
+                            c + egui::vec2(x, 4.0 - x * x * 0.14)
+                        }).collect();
+                        p.add(egui::Shape::line(smile, egui::Stroke::new(1.4, ink)));
+                        let emoji_btn = emoji_btn.on_hover_text("Emoji");
+                        let mut picked: Option<&str> = None;
+                        egui::Popup::menu(&emoji_btn)
+                            .id(egui::Id::unique("chat-emoji-picker"))
+                            .align(egui::RectAlign::TOP_START)
+                            .align_alternatives(&[egui::RectAlign::TOP_END])
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| picked = emoji_picker(ui));
+                        if let Some(e) = picked {
+                            insert_at_cursor(ui.ctx(), id, &mut self.compose, e);
                         }
                         if send_button(ui, pal, can_send).on_hover_text("Send (Enter)").clicked() {
                             send = true;
@@ -1353,6 +1402,7 @@ impl DeskApp {
                 .stick_to_bottom(true)
                 .id_salt(("signal-messages", key))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = if self.compact { 3.0 } else { 7.0 };
                     ui.add_space(6.0);
                     if messages.is_empty() {
                         let text = if !loaded {
@@ -1366,7 +1416,7 @@ impl DeskApp {
                     let previews = self.previews.clone();
                     for m in &messages {
                         let time = combined::time_label(m.time_ms as i64, now);
-                        let place = egui::Id::unique(("s-bubble", m.time_ms, &m.author, &m.text, m.reactions.len(), &time));
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), &time));
                         match culled(ui, place, |ui| bubble(ui, m, pal, &time, ready, ready, &previews)) {
                             Some(BubbleAction::React(emoji)) => {
                                 // Picking the reaction already chosen takes it back, as in Signal.
@@ -1456,6 +1506,7 @@ impl DeskApp {
                 .id_salt(("google-messages", id))
                 .show(ui, |ui| {
                     ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.y = if self.compact { 3.0 } else { 7.0 };
                     let waiting = if self.google_unreadable.as_deref() == Some(id) {
                         "This chat couldn't be read here. Use \"Open in Google's page\" above to see it."
                     } else {
@@ -1507,7 +1558,7 @@ impl DeskApp {
                             ..Default::default()
                         };
                         // Google's reactions aren't offered here, but replies are.
-                        let place = egui::Id::unique(("g-bubble", id, i, &it.key, &m.text, &it.quote, &it.time, &it.sender));
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, &it.time, &it.sender));
                         if let Some(BubbleAction::Reply) = culled(ui, place, |ui| bubble(ui, &m, pal, &it.time, false, ready, &previews)) {
                             let who = if it.outgoing {
                                 "You".to_owned()
@@ -1618,9 +1669,9 @@ impl DeskApp {
             if on.is_empty() {
                 ui.label(egui::RichText::new("No chat services are on").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Turn one on in Options to see its chats here.").weak());
+                ui.label(egui::RichText::new("Turn one on in Settings to see its chats here.").weak());
                 ui.add_space(18.0);
-                if primary_button(ui, pal, true, "⚙  Open Options").clicked() {
+                if primary_button(ui, pal, true, "⚙  Open Settings").clicked() {
                     self.options_open = true;
                 }
                 return;
@@ -1642,7 +1693,7 @@ impl DeskApp {
         });
     }
 
-    /// Options: turn each chat service on or off, or start one over.
+    /// Settings: turn each chat service on or off, or start one over.
     fn options_dialog(&mut self, ctx: &egui::Context) {
         let pal = self.palette(ctx);
         let mut close = false;
@@ -1660,7 +1711,7 @@ impl DeskApp {
                 ui.set_width(470.0);
                 let blue = ui.visuals().hyperlink_color;
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Options").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
+                    ui.label(egui::RichText::new("Settings").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let x = egui::Button::new(egui::RichText::new("✕").size(14.0))
                             .frame(false)
@@ -1672,102 +1723,108 @@ impl DeskApp {
                     });
                 });
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new("Chat services").size(13.0).weak());
-                ui.add_space(12.0);
-                for p in protocols::ALL {
-                    let mut on = self.is_on(p.source);
-                    let (color, status) = self.status(p.source, blue);
-                    egui::Frame::new()
-                        .fill(pal.list)
-                        .stroke(egui::Stroke::new(1.0, theme::line(pal)))
-                        .corner_radius(12)
-                        .inner_margin(egui::Margin::symmetric(16, 14))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::hover());
-                                draw_badge(ui.painter(), r.center(), 15.0, p.source);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        egui::RichText::new(p.name).family(bold()).size(15.0).color(ui.visuals().strong_text_color()),
-                                    );
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 158.0).max(120.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.theme_picker(ui);
+                        ui.label(egui::RichText::new("Chat services").size(13.0).weak());
+                        ui.add_space(12.0);
+                        for p in protocols::ALL {
+                            let mut on = self.is_on(p.source);
+                            let (color, status) = self.status(p.source, blue);
+                            egui::Frame::new()
+                                .fill(pal.list)
+                                .stroke(egui::Stroke::new(1.0, theme::line(pal)))
+                                .corner_radius(12)
+                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
-                                        ui.painter().circle_filled(dot.center(), 4.0, color);
-                                        ui.label(egui::RichText::new(capitalize(&status)).size(12.0).weak());
-                                    });
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if toggle(ui, &mut on, pal)
-                                        .on_hover_text(if on { "On: click to turn off" } else { "Off: click to turn on" })
-                                        .changed()
-                                    {
-                                        changes.push((p.source, on));
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                            ui.add(egui::Label::new(egui::RichText::new(p.about).size(12.5).weak()).wrap());
-                            ui.add_space(8.0);
-                            if self.confirm_reset == Some(p.source) {
-                                egui::Frame::new()
-                                    .fill(RED.gamma_multiply(0.08))
-                                    .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.5)))
-                                    .corner_radius(10)
-                                    .inner_margin(egui::Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(egui::RichText::new(format!("Start {} over?", p.name)).family(bold()).size(13.5));
-                                        ui.add_space(2.0);
-                                        ui.add(egui::Label::new(egui::RichText::new(p.reset_detail).size(12.5)).wrap());
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            let go = egui::Button::new(egui::RichText::new("Start over").color(Color32::WHITE))
-                                                .fill(RED)
-                                                .corner_radius(14)
-                                                .min_size(egui::vec2(0.0, 28.0));
-                                            if ui.add(go).clicked() {
-                                                reset = Some(p.source);
-                                            }
-                                            if ui.add(egui::Button::new("Cancel").corner_radius(14).min_size(egui::vec2(0.0, 28.0))).clicked() {
-                                                self.confirm_reset = None;
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::hover());
+                                        draw_badge(ui.painter(), r.center(), 15.0, p.source);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                egui::RichText::new(p.name).family(bold()).size(15.0).color(ui.visuals().strong_text_color()),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
+                                                ui.painter().circle_filled(dot.center(), 4.0, color);
+                                                ui.label(egui::RichText::new(capitalize(&status)).size(12.0).weak());
+                                            });
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if toggle(ui, &mut on, pal)
+                                                .on_hover_text(if on { "On: click to turn off" } else { "Off: click to turn on" })
+                                                .changed()
+                                            {
+                                                changes.push((p.source, on));
                                             }
                                         });
                                     });
-                            } else {
-                                let b = egui::Button::new(egui::RichText::new("Start over…").size(12.5).color(if on {
-                                    RED
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                }))
-                                .corner_radius(14)
-                                .min_size(egui::vec2(0.0, 26.0));
-                                let tip = if on {
-                                    "Forget this service's sign-in or link and set it up again"
-                                } else {
-                                    "Turn it on first to start it over"
-                                };
-                                if ui.add_enabled(on, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                                    self.confirm_reset = Some(p.source);
-                                }
-                            }
-                        });
-                    ui.add_space(10.0);
-                }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "A service that's off is stopped and hidden with all its chats. Its sign-in and pairing stay \
-                             on this computer, so turning it back on carries on where you left off.",
-                        )
-                        .size(12.0)
-                        .weak(),
-                    )
-                    .wrap(),
-                );
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(egui::RichText::new(p.about).size(12.5).weak()).wrap());
+                                    ui.add_space(8.0);
+                                    if self.confirm_reset == Some(p.source) {
+                                        egui::Frame::new()
+                                            .fill(RED.gamma_multiply(0.08))
+                                            .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.5)))
+                                            .corner_radius(10)
+                                            .inner_margin(egui::Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(egui::RichText::new(format!("Start {} over?", p.name)).family(bold()).size(13.5));
+                                                ui.add_space(2.0);
+                                                ui.add(egui::Label::new(egui::RichText::new(p.reset_detail).size(12.5)).wrap());
+                                                ui.add_space(8.0);
+                                                ui.horizontal(|ui| {
+                                                    let go = egui::Button::new(egui::RichText::new("Start over").color(Color32::WHITE))
+                                                        .fill(RED)
+                                                        .corner_radius(14)
+                                                        .min_size(egui::vec2(0.0, 28.0));
+                                                    if ui.add(go).clicked() {
+                                                        reset = Some(p.source);
+                                                    }
+                                                    if ui.add(egui::Button::new("Cancel").corner_radius(14).min_size(egui::vec2(0.0, 28.0))).clicked() {
+                                                        self.confirm_reset = None;
+                                                    }
+                                                });
+                                            });
+                                    } else {
+                                        let b = egui::Button::new(egui::RichText::new("Start over…").size(12.5).color(if on {
+                                            RED
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        }))
+                                        .corner_radius(14)
+                                        .min_size(egui::vec2(0.0, 26.0));
+                                        let tip = if on {
+                                            "Forget this service's sign-in or link and set it up again"
+                                        } else {
+                                            "Turn it on first to start it over"
+                                        };
+                                        if ui.add_enabled(on, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                                            self.confirm_reset = Some(p.source);
+                                        }
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "A service that's off is stopped and hidden with all its chats. Its sign-in and pairing stay \
+                                     on this computer, so turning it back on carries on where you left off.",
+                                )
+                                .size(12.0)
+                                .weak(),
+                            )
+                            .wrap(),
+                        );
+                    });
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, pal, true, "Done").clicked() {
@@ -1870,7 +1927,7 @@ impl DeskApp {
                 Link::Disabled => {
                     ui.heading("Signal is turned off");
                     ui.add_space(6.0);
-                    ui.label("Turn it back on in Options; it stays linked to your phone.");
+                    ui.label("Turn it back on in Settings; it stays linked to your phone.");
                 }
             }
         });
@@ -2178,45 +2235,32 @@ impl eframe::App for DeskApp {
             self.qr = None;
         }
 
-        // The window's backdrop is the bar's colour; the chat list and the main area sit on it
-        // as two rounded cards with a gap all around, so the sections have room to breathe.
         ui.painter().rect_filled(ui.max_rect(), 0.0, bar_fill);
         let line = egui::Stroke::new(1.0, theme::line(pal));
-
-        egui::Panel::top("bar")
-            .exact_size(BAR_HEIGHT)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(GAP as i8 + 6, 8)))
-            .show(ui, |ui| self.top_bar(ui));
-
         egui::Panel::left("chats")
             .resizable(true)
             .show_separator_line(false)
-            .default_size(330.0)
-            .size_range(250.0..=540.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(list_fill)
-                    .stroke(line)
-                    .corner_radius(CARD_RADIUS)
-                    .outer_margin(egui::Margin { left: GAP as i8, right: (GAP / 2.0) as i8, top: 0, bottom: GAP as i8 })
-                    .inner_margin(egui::Margin::symmetric(14, 0)),
-            )
+            .default_size(326.0)
+            .size_range(302.0..=540.0_f32.min(ui.available_width() * 0.45))
+            .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ui, |ui| {
-                egui::Panel::bottom("theme-bar")
+                egui::Panel::bottom("sidebar-footer")
                     .resizable(false)
-                    .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(0, 6)))
-                    .show(ui, |ui| self.theme_picker(ui));
+                    .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(0, 12)))
+                    .show(ui, |ui| self.sidebar_footer(ui));
                 self.chat_list(ui)
             });
 
-        let outer = ui.available_rect_before_wrap();
-        let rect = Rect::from_min_max(
-            outer.min + egui::vec2(GAP / 2.0, 0.0),
-            outer.max - egui::vec2(GAP, GAP),
-        );
-        ui.painter().rect(rect, CARD_RADIUS, pal.panel, line, egui::StrokeKind::Outside);
+        if self.view == View::Web {
+            egui::Panel::top("web-toolbar")
+                .exact_size(48.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(12, 6)))
+                .show(ui, |ui| self.web_toolbar(ui));
+        }
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, pal.panel);
+        ui.painter().vline(rect.left(), rect.y_range(), line);
         let ppp = ctx.pixels_per_point();
         let px = [
             (rect.min.x * ppp).round() as i32,
@@ -2243,7 +2287,7 @@ impl eframe::App for DeskApp {
         // Where the page goes: in the main area when it's what's showing, out of sight (but
         // still running, so its open chat keeps being read and stays marked read) behind a
         // Google chat drawn by the app, and hidden otherwise. (The page is a window of its own
-        // that would cover the Options dialog, so it steps aside while that's open.)
+        // that would cover the Settings dialog, so it steps aside while that's open.)
         let mode: u8 = match self.view {
             View::Web if self.page_ready(&ctx) && !self.options_open => 1,
             View::GoogleChat(_) => 2,
@@ -2361,9 +2405,9 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
 
 /// One row of the chat list: protocol badge, name, time, last message, unread count, and a
 /// ⋮ button (or right-click) for the chat's options. Returns (row clicked, menu choice).
-fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, list_bg: Color32) -> (bool, Option<RowAction>) {
+fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, pal: &Palette, row_height: f32) -> (bool, Option<RowAction>) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_height), Sense::hover());
     let tag = if row.source == Source::Messages { "m" } else { "s" };
     let resp = ui.interact(rect, egui::Id::unique(("row", tag, row.key.as_str())), Sense::click());
     // The options button sits on top of the row's top-right corner.
@@ -2376,9 +2420,9 @@ fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, list_bg: Color32) -> (
     let p = ui.painter_at(rect);
     let hovered = ui.rect_contains_pointer(rect);
     // The badge's ring takes the colour behind the row, so it looks cut out of the picture.
-    let mut ring = list_bg;
+    let mut ring = pal.list;
     if selected {
-        let fill = visuals.selection.bg_fill;
+        let fill = theme::selected_row(pal);
         p.rect_filled(rect, 10.0, fill);
         ring = fill;
     } else if hovered || menu_open {
@@ -2414,18 +2458,18 @@ fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, list_bg: Color32) -> (
     let right_edge = if show_dots { dots_rect.min.x - 4.0 } else { rect.max.x - 12.0 };
     let time_color = if unread && !row.muted { accent } else { weak };
     let time = p.layout_no_wrap(row.time_label.clone(), FontId::proportional(11.5), time_color);
-    let mut time_pos = egui::pos2(right_edge - time.size().x, rect.min.y + 13.0);
+    let mut time_pos = egui::pos2(right_edge - time.size().x, rect.center().y - 20.0);
     p.galley(time_pos, time, time_color);
     if row.muted {
         // A small bell with a slash.
-        let c = egui::pos2(time_pos.x - 10.0, rect.min.y + 21.0);
+        let c = egui::pos2(time_pos.x - 10.0, rect.center().y - 12.0);
         draw_muted(&p, c, weak);
         time_pos.x -= 20.0;
     }
 
-    let name_family = if unread { bold() } else { FontFamily::Proportional };
-    let name = one_line(&p, &row.name, FontId::new(14.5, name_family), if unread { strong } else { text }, time_pos.x - name_x - 8.0);
-    p.galley(egui::pos2(name_x, rect.min.y + 11.0), name, text);
+    let name_color = if selected { accent } else if unread { strong } else { text };
+    let name = one_line(&p, &row.name, FontId::new(14.5, bold()), name_color, time_pos.x - name_x - 8.0);
+    p.galley(egui::pos2(name_x, rect.center().y - 22.0), name, name_color);
 
     let mut snippet_right = rect.max.x - 12.0;
     if unread {
@@ -2434,13 +2478,13 @@ fn chat_row(ui: &mut egui::Ui, row: &Row, selected: bool, list_bg: Color32) -> (
         let on = if visuals.dark_mode && !row.muted { Color32::from_rgb(20, 22, 30) } else { Color32::WHITE };
         let g = p.layout_no_wrap(count, FontId::new(11.0, bold()), on);
         let w = (g.size().x + 12.0).max(20.0);
-        let pill = Rect::from_center_size(egui::pos2(rect.max.x - 12.0 - w / 2.0, rect.min.y + 43.0), egui::vec2(w, 20.0));
+        let pill = Rect::from_center_size(egui::pos2(rect.max.x - 12.0 - w / 2.0, rect.center().y + 11.0), egui::vec2(w, 20.0));
         p.rect_filled(pill, 10.0, fill);
         p.galley(pill.center() - g.size() / 2.0, g, on);
         snippet_right = pill.min.x - 8.0;
     }
     let snippet = one_line(&p, &row.snippet, FontId::proportional(12.5), if unread { text } else { weak }, snippet_right - name_x);
-    p.galley(egui::pos2(name_x, rect.min.y + 34.0), snippet, weak);
+    p.galley(egui::pos2(name_x, rect.center().y + 2.0), snippet, weak);
 
     let what = match row.source {
         Source::Messages => "Google Messages (SMS/RCS). Right-click for options.",
@@ -2509,8 +2553,7 @@ fn chat_header(
     what: &str,
     button: Option<&str>,
 ) -> bool {
-    let top_round = egui::CornerRadius { nw: CARD_RADIUS, ne: CARD_RADIUS, sw: 0, se: 0 };
-    ui.painter().rect_filled(header, top_round, pal.list);
+    ui.painter().rect_filled(header, 0.0, pal.list);
     let mut clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(egui::vec2(24.0, 0.0))), |ui| {
         ui.horizontal_centered(|ui| {
@@ -2520,12 +2563,16 @@ fn chat_header(
             let bc = r.center() + egui::vec2(14.0, 14.0);
             ui.painter().circle_filled(bc, 8.5, pal.list);
             draw_badge(ui.painter(), bc, 6.5, source);
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(egui::RichText::new(name).family(bold()).size(16.0).color(ui.visuals().strong_text_color()));
-                ui.label(egui::RichText::new(what).size(11.5).weak());
-            });
+            let reserve = if button.is_some() { 175.0 } else { 0.0 };
+            let width = (ui.available_width() - reserve).max(64.0);
+            let (text, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
+            for (label, font, color, y) in [
+                (name, FontId::new(16.0, bold()), ui.visuals().strong_text_color(), 0.0),
+                (what, FontId::proportional(11.5), ui.visuals().weak_text_color(), 22.0),
+            ] {
+                let galley = one_line(ui.painter(), label, font, color, width);
+                ui.painter().galley(text.min + egui::vec2(0.0, y), galley, color);
+            }
             if let Some(label) = button {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let b = egui::Button::new(egui::RichText::new(label).size(12.5)).corner_radius(14).min_size(egui::vec2(0.0, 28.0));
@@ -2639,14 +2686,15 @@ fn initials(name: &str) -> String {
 /// (two for a group) when the name has no letters to show.
 fn draw_avatar(p: &egui::Painter, c: Pos2, r: f32, name: &str, group: bool) {
     let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
-    let fill = AVATAR_COLORS[hash as usize % AVATAR_COLORS.len()];
+    let base = AVATAR_COLORS[hash as usize % AVATAR_COLORS.len()];
+    let fill = Color32::WHITE.lerp_to_gamma(base, 0.18);
+    let ink = base.lerp_to_gamma(Color32::BLACK, 0.33);
     p.circle_filled(c, r, fill);
     let letters = initials(name);
     if !letters.is_empty() && !group {
-        p.text(c, egui::Align2::CENTER_CENTER, letters, FontId::new(r * 0.78, bold()), Color32::WHITE);
+        p.text(c, egui::Align2::CENTER_CENTER, letters, FontId::new(r * 0.71, bold()), ink);
         return;
     }
-    let white = Color32::from_white_alpha(235);
     let person = |head: Pos2, scale: f32, color: Color32| {
         p.circle_filled(head, r * 0.27 * scale, color);
         // Shoulders: a circle's top, kept inside the picture.
@@ -2663,10 +2711,10 @@ fn draw_avatar(p: &egui::Painter, c: Pos2, r: f32, name: &str, group: bool) {
         p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
     };
     if group {
-        person(c + egui::vec2(-r * 0.3, -r * 0.2), 0.8, white.gamma_multiply(0.75));
-        person(c + egui::vec2(r * 0.22, -r * 0.12), 0.9, white);
+        person(c + egui::vec2(-r * 0.3, -r * 0.2), 0.8, ink.gamma_multiply(0.75));
+        person(c + egui::vec2(r * 0.22, -r * 0.12), 0.9, ink);
     } else {
-        person(c + egui::vec2(0.0, -r * 0.22), 1.0, white);
+        person(c + egui::vec2(0.0, -r * 0.22), 1.0, ink);
     }
 }
 
@@ -2690,12 +2738,12 @@ fn draw_muted(p: &egui::Painter, c: Pos2, color: Color32) {
 fn primary_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool, text: &str) -> egui::Response {
     let b = egui::Button::new(egui::RichText::new(text).family(bold()).size(13.0).color(pal.sent_text))
         .fill(pal.sent)
-        .corner_radius(16)
-        .min_size(egui::vec2(0.0, 30.0));
+        .corner_radius(9)
+        .min_size(egui::vec2(0.0, 32.0));
     ui.add_enabled(enabled, b)
 }
 
-/// A round send button with a paper-plane arrow.
+/// A send button with a paper-plane arrow.
 fn send_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
     let c = rect.center();
@@ -2708,7 +2756,7 @@ fn send_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool) -> egui::Respons
     };
     let on = if enabled { pal.sent_text } else { ui.visuals().weak_text_color() };
     let p = ui.painter();
-    p.circle_filled(c, 17.0, fill);
+    p.rect_filled(rect, 9.0, fill);
     let tip = c + egui::vec2(7.5, 0.0);
     let wing_top = c + egui::vec2(-6.5, -7.0);
     let wing_bottom = c + egui::vec2(-6.5, 7.0);
@@ -2720,11 +2768,15 @@ fn send_button(ui: &mut egui::Ui, pal: &Palette, enabled: bool) -> egui::Respons
 
 /// The rounded search box with a magnifying glass.
 fn search_field(ui: &mut egui::Ui, text: &mut String) {
+    let id = egui::Id::unique("chat-search");
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let v = ui.visuals().clone();
     egui::Frame::new()
-        .fill(v.extreme_bg_color)
+        .fill(v.panel_fill)
         .stroke(v.widgets.noninteractive.bg_stroke)
-        .corner_radius(18)
+        .corner_radius(10)
         .inner_margin(egui::Margin { left: 12, right: 10, top: 1, bottom: 1 })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2736,7 +2788,8 @@ fn search_field(ui: &mut egui::Ui, text: &mut String) {
                 ui.painter().line_segment([c + egui::vec2(3.7, 3.7), c + egui::vec2(7.5, 7.5)], s);
                 ui.add(
                     egui::TextEdit::singleline(text)
-                        .hint_text("Search")
+                        .id(id)
+                        .hint_text("Search chats")
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::symmetric(0, 8))
                         .desired_width(ui.available_width()),
@@ -2745,20 +2798,20 @@ fn search_field(ui: &mut egui::Ui, text: &mut String) {
         });
 }
 
-/// A clickable status in the top bar: badge, coloured dot, words.
+/// A clickable status in the sidebar: badge, coloured dot, words.
 fn status_item(ui: &mut egui::Ui, source: Source, color: Color32, text: &str) -> egui::Response {
     // A pill: service badge, words, and a coloured light at the end.
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), ui.visuals().text_color());
-    let size = egui::vec2(5.0 + 18.0 + 7.0 + galley.size().x + 10.0 + 8.0 + 10.0, 28.0);
+    let size = egui::vec2(45.0 + galley.size().x, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let v = ui.visuals();
     let p = ui.painter();
     let fill = if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.widgets.inactive.weak_bg_fill };
     p.rect_filled(rect, 14.0, fill);
     draw_badge(p, egui::pos2(rect.min.x + 5.0 + 9.0, rect.center().y), 9.0, source);
-    let tx = rect.min.x + 5.0 + 18.0 + 7.0;
+    let tx = rect.min.x + 27.0;
     p.galley(egui::pos2(tx, rect.center().y - galley.size().y / 2.0), galley.clone(), v.text_color());
-    let light = egui::pos2(tx + galley.size().x + 10.0 + 4.0, rect.center().y);
+    let light = egui::pos2(rect.right() - 10.0, rect.center().y);
     p.circle_filled(light, 6.5, color.gamma_multiply(0.25));
     p.circle_filled(light, 4.0, color);
     resp
@@ -2860,7 +2913,7 @@ fn bubble(
     let jumbo = m.text.chars().count() <= 12
         && m.text.chars().any(|c| c as u32 >= 0x2000)
         && !m.text.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation());
-    let text_size = if jumbo { 32.0 } else { 14.0 };
+    let text_size = if jumbo { 32.0 } else { 14.5 };
     // Size the bubble to its text (up to max_w), so short messages get short bubbles.
     let p = ui.painter();
     let natural = [
@@ -2931,6 +2984,7 @@ fn bubble(
         let bottom = if m.reactions.is_empty() { 8 } else { 14 };
         let frame = egui::Frame::new()
             .fill(fill)
+            .stroke(if m.outgoing { egui::Stroke::NONE } else { egui::Stroke::new(1.0, theme::line(pal)) })
             .corner_radius(corners)
             .inner_margin(egui::Margin { left: 13, right: 13, top: 8, bottom })
             .show(ui, |ui| {
@@ -2982,12 +3036,6 @@ fn bubble(
                         // The same link can be in several messages, so each card's id is the message's.
                         let id = egui::Id::unique(("link-card", m.time_ms, m.author.as_str(), m.outgoing));
                         bubble_link_card(ui, &link, previews, color, tint, pal, id);
-                    }
-                    // The time sits in the bubble's bottom-right corner.
-                    if !time.is_empty() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            ui.label(egui::RichText::new(time).size(10.5).color(color.gamma_multiply(0.7)));
-                        });
                     }
                 });
             });
@@ -3095,6 +3143,15 @@ fn bubble(
             }
         }
         ui.add_space(4.0);
+    }
+    if !time.is_empty() {
+        let (stamp, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
+        let (pos, align) = if m.outgoing {
+            (stamp.right_center() - egui::vec2(4.0, 0.0), egui::Align2::RIGHT_CENTER)
+        } else {
+            (stamp.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER)
+        };
+        ui.painter().text(pos, align, time, FontId::proportional(11.0), ui.visuals().weak_text_color());
     }
     picked
 }
@@ -3393,7 +3450,7 @@ fn signal_dir() -> PathBuf {
 
 /// "Start over" for a Signal that isn't linked (or whose database is broken): its folder is
 /// moved aside and cleared, so the next start makes a fresh one. Only ever the app's own folder,
-/// and only when the person confirmed it in Options.
+/// and only when the person confirmed it in Settings.
 fn forget_signal_folder() {
     let dir = signal_dir();
     let aside = dir.with_file_name(format!("Signal-reset-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));

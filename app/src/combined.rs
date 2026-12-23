@@ -38,6 +38,26 @@ pub struct Row {
     sort_ms: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChatFilter {
+    All,
+    Unread,
+    Service(Source),
+}
+
+impl ChatFilter {
+    pub fn matches(self, row: &Row, needle: &str) -> bool {
+        let included = match self {
+            Self::All => true,
+            Self::Unread => row.unread > 0,
+            Self::Service(source) => row.source == source,
+        };
+        included && (needle.is_empty()
+            || row.name.to_lowercase().contains(needle)
+            || row.snippet.to_lowercase().contains(needle))
+    }
+}
+
 /// Reads the page's report: records split by \x1e, fields by \x1f (id, name, snippet, time, unread).
 pub fn parse_google_report(body: &str) -> Vec<GoogleChat> {
     body.split('\x1e')
@@ -293,6 +313,20 @@ mod tests {
         assert_eq!(names, ["Ann", "Cat", "Bob"]);
         assert_eq!(rows[0].unread, 1);
         assert_eq!(rows[1].source, Source::Signal);
+    }
+
+    #[test]
+    fn filters_intersect_with_search() {
+        let g = GoogleChat { id: "a".into(), name: "Ann".into(), snippet: "Trail".into(), time: "Mon".into(), unread: true };
+        let s = signal::Chat { name: "Bob".into(), snippet: "TRAIL".into(), ..Default::default() };
+        let rows = merge(&[g], &[s], now());
+        let count = |filter: ChatFilter, needle: &str| rows.iter().filter(|r| filter.matches(r, needle)).count();
+        assert_eq!(count(ChatFilter::All, "trail"), 2);
+        assert_eq!(count(ChatFilter::Unread, ""), 1);
+        assert_eq!(count(ChatFilter::Unread, "bob"), 0);
+        assert_eq!(count(ChatFilter::Service(Source::Signal), "trail"), 1);
+        assert_eq!(count(ChatFilter::Service(Source::Messages), "ann"), 1);
+        assert_eq!(count(ChatFilter::Service(Source::Messages), "bob"), 0);
     }
 
     #[test]

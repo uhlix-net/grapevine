@@ -34,38 +34,38 @@ pub const THEMES: &[Palette] = &[
     Palette {
         name: "System",
         dark: false,
-        bar: rgb(241, 243, 244),
-        list: rgb(248, 249, 250),
-        panel: rgb(252, 252, 253),
+        bar: rgb(246, 248, 252),
+        list: rgb(255, 255, 255),
+        panel: rgb(246, 248, 252),
         field: rgb(255, 255, 255),
-        accent: rgb(26, 115, 232),
-        sent: rgb(84, 92, 230),
+        accent: rgb(35, 85, 204),
+        sent: rgb(39, 93, 224),
         sent_text: Color32::WHITE,
-        received: rgb(233, 234, 238),
+        received: rgb(255, 255, 255),
     },
     Palette {
         name: "Light",
         dark: false,
-        bar: rgb(241, 243, 244),
-        list: rgb(248, 249, 250),
-        panel: rgb(252, 252, 253),
+        bar: rgb(246, 248, 252),
+        list: rgb(255, 255, 255),
+        panel: rgb(246, 248, 252),
         field: rgb(255, 255, 255),
-        accent: rgb(26, 115, 232),
-        sent: rgb(84, 92, 230),
+        accent: rgb(35, 85, 204),
+        sent: rgb(39, 93, 224),
         sent_text: Color32::WHITE,
-        received: rgb(233, 234, 238),
+        received: rgb(255, 255, 255),
     },
     Palette {
         name: "Dark",
         dark: true,
-        bar: rgb(41, 42, 45),
-        list: rgb(35, 36, 39),
-        panel: rgb(27, 27, 29),
-        field: rgb(16, 16, 18),
-        accent: rgb(138, 180, 248),
-        sent: rgb(84, 92, 230),
+        bar: rgb(25, 35, 55),
+        list: rgb(25, 35, 55),
+        panel: rgb(16, 24, 39),
+        field: rgb(25, 35, 55),
+        accent: rgb(162, 194, 255),
+        sent: rgb(39, 93, 224),
         sent_text: Color32::WHITE,
-        received: rgb(52, 53, 58),
+        received: rgb(29, 42, 64),
     },
     Palette {
         name: "Ocean",
@@ -130,8 +130,8 @@ pub const THEMES: &[Palette] = &[
 ];
 
 pub const SYSTEM: usize = 0;
-const LIGHT: usize = 1;
-const DARK: usize = 2;
+pub const LIGHT: usize = 1;
+pub const DARK: usize = 2;
 
 /// The palette in use: "System" becomes Light or Dark as Windows is set.
 pub fn palette(choice: usize, system_dark: bool) -> &'static Palette {
@@ -159,7 +159,13 @@ fn visuals(p: &Palette) -> egui::Visuals {
     v.faint_bg_color = mix(p.panel, p.bar, 0.5);
     v.hyperlink_color = p.accent;
     v.text_cursor.stroke.color = p.accent;
-    // Selected text and rows: a soft tint of the accent.
+    if matches!(p.name, "Light" | "Dark") {
+        let ink = if p.dark { rgb(238, 244, 255) } else { rgb(25, 39, 63) };
+        v.widgets.noninteractive.fg_stroke.color = ink;
+        v.widgets.active.fg_stroke.color = ink;
+        v.weak_text_color = Some(if p.dark { rgb(165, 182, 207) } else { rgb(98, 113, 136) });
+    }
+    // Text selection needs more contrast than a selected conversation.
     v.selection.bg_fill = if p.dark { mix(p.accent, Color32::BLACK, 0.45) } else { mix(p.accent, Color32::WHITE, 0.62) };
     // Buttons take a hint of the accent.
     let base = mix(p.bar, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.06);
@@ -202,8 +208,14 @@ fn visuals(p: &Palette) -> egui::Visuals {
     v
 }
 
+pub fn selected_row(p: &Palette) -> Color32 {
+    mix(p.list, p.accent, if p.dark { 0.19 } else { 0.10 })
+}
+
 /// The thin line between areas: barely darker (or lighter) than the list.
 pub fn line(p: &Palette) -> Color32 {
+    if p.name == "Light" { return rgb(226, 231, 239); }
+    if p.name == "Dark" { return rgb(45, 58, 80); }
     mix(p.list, if p.dark { Color32::WHITE } else { Color32::BLACK }, if p.dark { 0.1 } else { 0.09 })
 }
 
@@ -241,6 +253,21 @@ fn file() -> PathBuf {
 
 pub fn load() -> usize {
     std::fs::read_to_string(file()).ok().and_then(|s| index_of(&s)).unwrap_or(SYSTEM)
+}
+
+pub fn compact() -> bool {
+    crate::app_folder().join("compact.txt").is_file()
+}
+
+pub fn save_compact(enabled: bool) {
+    let dir = crate::app_folder();
+    let path = dir.join("compact.txt");
+    if enabled {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path, "compact");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn save(choice: usize) {

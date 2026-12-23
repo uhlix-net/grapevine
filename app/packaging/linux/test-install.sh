@@ -13,10 +13,12 @@ case "$VARIANT" in
 esac
 
 podman run --rm -e VARIANT="$VARIANT" -e EXTRA="$EXTRA" -e RPM="$RPM" -v "$APP":/work "$IMAGE" bash -c '
-  set -e
+  set -eo pipefail
   [ -n "$EXTRA" ] && dnf -y -q install $EXTRA >/dev/null
   echo "== dnf install of the package"
-  dnf -y -q install /work/dist/grapevine-*.$RPM.x86_64.rpm
+  latest=$(ls -v /work/dist/grapevine-*.$RPM.x86_64.rpm | tail -1)
+  dnf -y -q install "$latest" mesa-dri-drivers
+  rpm -V grapevine
   rpm -q grapevine
   rpm -ql grapevine
   echo "== starting it on a virtual screen"
@@ -29,7 +31,17 @@ podman run --rm -e VARIANT="$VARIANT" -e EXTRA="$EXTRA" -e RPM="$RPM" -v "$APP":
   mkdir -p /work/shots
   # Containers cannot run WebKit'"'"'s process sandbox; this switch is for this test only.
   export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
-  DISPLAY=:99 dbus-run-session -- grapevine --screenshot /work/shots/linux-$VARIANT.png 2>&1 | tail -5 || \
-    DISPLAY=:99 grapevine --screenshot /work/shots/linux-$VARIANT.png 2>&1 | tail -5
-  ls -l /work/shots/linux-$VARIANT.png
+  export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1
+  for view in signal google apps about welcome; do
+    case "$view" in
+      signal) args=(--sample-chats --theme light) ;;
+      google) args=(--sample-chats --sample-google --theme dark) ;;
+      apps) args=(--sample-chats --show-options --theme light) ;;
+      about) args=(--sample-chats --show-about --theme dark) ;;
+      welcome) args=() ;;
+    esac
+    shot="/work/shots/linux-$VARIANT-$view.png"
+    timeout 60 dbus-run-session -- grapevine "${args[@]}" --screenshot "$shot" 2>&1 | tail -5
+    test -s "$shot"
+  done
 ' 2>&1 | grep -v "shared mount"

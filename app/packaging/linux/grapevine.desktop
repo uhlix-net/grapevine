@@ -2,11 +2,11 @@
 Type=Application
 Name=Grapevine
 GenericName=Text Messages
-Comment=Send and receive your phone's text messages from the desktop
+Comment=Read and reply to Google Messages and Signal chats
 Exec=grapevine
 Icon=grapevine
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
-Keywords=sms;text;messages;chat;
+Keywords=signal;sms;rcs;text;messages;chat;
 StartupWMClass=grapevine
 StartupNotify=true

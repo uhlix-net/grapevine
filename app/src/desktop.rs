@@ -1,6 +1,4 @@
-//! Windows window. egui draws the window, the sidebar and the combined chat list.
-//! Google Messages is shown on the right by Microsoft Edge WebView2 (the web engine that ships
-//! with Windows 10/11); Signal chats are drawn by the app itself (see signal.rs).
+//! Shared native desktop UI for Google Messages and Signal.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
+#[cfg(target_os = "linux")]
+use crate::linux::{self as capture, WebView, PageLoadEvent};
+#[cfg(windows)]
+use crate::{capture, cdp};
+#[cfg(windows)]
 use wry::dpi::{PhysicalPosition, PhysicalSize};
+#[cfg(windows)]
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
 use crate::combined::{self, ChatFilter, GoogleChat, GoogleConv, GoogleItem, Row, Source};
@@ -16,13 +20,13 @@ use crate::linkpreview::{self, Card, Previews, Shown};
 use crate::protocols::{self, BadgeShape, Enabled};
 use crate::signal::{self, Command, Link, QuoteRef, SignalHandle};
 use crate::theme::{self, Palette};
-use crate::{capture, cdp, parse_unread, shell, Args, SettingsTab, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
+use crate::{parse_unread, shell, Args, SettingsTab, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
 
 const GREEN: Color32 = Color32::from_rgb(30, 142, 62);
 const AMBER: Color32 = Color32::from_rgb(242, 153, 0);
 const RED: Color32 = Color32::from_rgb(217, 48, 37);
 
-static BOLD_FONT: AtomicBool = AtomicBool::new(false);
+pub(crate) static BOLD_FONT: AtomicBool = AtomicBool::new(false);
 
 /// The emoji picker's choices, by group.
 const EMOJI: &[(&str, &str)] = &[
@@ -36,6 +40,17 @@ const EMOJI: &[(&str, &str)] = &[
 
 /// One tap reactions on a Signal message.
 const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
+
+#[cfg(windows)]
+fn web_bounds(px: [i32; 4]) -> wry::Rect {
+    wry::Rect {
+        position: PhysicalPosition::new(px[0], px[1]).into(),
+        size: PhysicalSize::new(px[2] as u32, px[3] as u32).into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn web_bounds(px: [i32; 4]) -> [i32; 4] { px }
 
 fn bold() -> FontFamily {
     if BOLD_FONT.load(Ordering::Relaxed) {
@@ -129,7 +144,9 @@ enum View {
 
 struct DeskApp {
     shared: Arc<Mutex<Shared>>,
+    #[cfg(windows)]
     web_context: WebContext,
+    sample_chats: bool,
     webview: Option<WebView>,
     webview_error: Option<String>,
     last_bounds: Option<[i32; 4]>,
@@ -229,7 +246,9 @@ impl DeskApp {
             SignalHandle::off()
         } else if !enabled.is_on(Source::Signal) {
             SignalHandle::idle(Link::Disabled)
-        } else if screenshot.is_some() {
+        } else if screenshot.is_some() && !link_check {
+            SignalHandle::off()
+        } else if link_check {
             SignalHandle::start(crate::data_dir(true).join("signal"), ctx.clone())
         } else {
             SignalHandle::start(signal_dir(), ctx.clone())
@@ -255,7 +274,9 @@ impl DeskApp {
         }
         Self {
             shared,
+            #[cfg(windows)]
             web_context: WebContext::new(Some(crate::data_dir(screenshot.is_some()))),
+            sample_chats,
             webview: None,
             webview_error: None,
             last_bounds: None,
@@ -316,8 +337,9 @@ impl DeskApp {
         }
     }
 
-    fn create_webview(&mut self, frame: &eframe::Frame, ctx: &egui::Context, bounds: wry::Rect) {
+    fn create_webview(&mut self, frame: &eframe::Frame, ctx: &egui::Context, px: [i32; 4]) {
         let dark = self.palette(ctx).dark;
+        #[cfg(windows)]
         let bg = if dark { (32, 33, 36, 255) } else { (255, 255, 255, 255) };
 
         let s_load = self.shared.clone();
@@ -328,115 +350,125 @@ impl DeskApp {
         let c_title = ctx.clone();
 
         let start_url = self.start_url.clone();
-        use wry::WebViewBuilderExtWindows;
-        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            // The page spends most of its time out of sight now (its chats are drawn by the
-            // app), so keep its timers and updates at full speed while it's hidden. wry's own
-            // default switches are kept alongside.
-            .with_additional_browser_args(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
-                 --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
-            )
-            .with_url(start_url)
-            .with_bounds(bounds)
-            // Shown once the page has hidden its own chat list (see `page_ready`).
-            .with_visible(false)
-            .with_background_color(bg)
-            .with_focused(false)
-            .with_clipboard(true)
-            .with_devtools(false)
-            // A tiny watcher inside the page reports whether the conversation list is showing
-            // and which conversations it lists; Google Messages switches screens without
-            // reloading, so the address alone can't be trusted.
-            .with_initialization_script(STATUS_SCRIPT)
-            .with_ipc_handler(move |req| {
-                let body = req.body();
-                if let Some(rest) = body.strip_prefix("status|") {
-                    let (flag, url) = rest.split_once('|').unwrap_or((rest, ""));
+        let ipc = move |body: &str| {
+            if let Some(rest) = body.strip_prefix("status|") {
+                let (flag, url) = rest.split_once('|').unwrap_or((rest, ""));
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.connected = flag == "1";
+                    s.reports += 1;
+                    s.loading = false;
+                    s.loaded_once = true;
+                    if !url.is_empty() {
+                        s.url = url.to_owned();
+                    }
+                }
+                c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("chats|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.google_chats = combined::parse_google_report(rest);
+                }
+                c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("msgs|") {
+                if let Some(conv) = combined::parse_google_messages(rest) {
                     if let Ok(mut s) = s_ipc.lock() {
-                        s.connected = flag == "1";
-                        s.reports += 1;
+                        s.google_conv = Some((conv, Instant::now()));
+                    }
+                }
+                c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("send|") {
+                let (flag, why) = rest.split_once('|').unwrap_or((rest, ""));
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.send_result = Some((flag == "ok", why.chars().take(300).collect()));
+                }
+                c_ipc.request_repaint();
+            } else if body.starts_with("listready|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.list_ready = true;
+                }
+                c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("action|") {
+                let mut parts = rest.splitn(3, '|');
+                let ok = parts.next() == Some("ok");
+                let act = parts.next().unwrap_or("").to_owned();
+                let text: String = parts.next().unwrap_or("").chars().take(120).collect();
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.action_result = Some((ok, act, text));
+                }
+                c_ipc.request_repaint();
+            }
+        };
+        let load = move |event, url: String| {
+            if let Ok(mut s) = s_load.lock() {
+                match event {
+                    PageLoadEvent::Started => {
+                        s.loading = true;
+                        // A fresh page: keep it out of sight until its list is hidden again.
+                        s.list_ready = false;
+                        s.load_started = Some(Instant::now());
+                    }
+                    PageLoadEvent::Finished => {
                         s.loading = false;
                         s.loaded_once = true;
-                        if !url.is_empty() {
-                            s.url = url.to_owned();
-                        }
+                        s.loaded_at = Some(Instant::now());
+                        s.loads += 1;
                     }
-                    c_ipc.request_repaint();
-                } else if let Some(rest) = body.strip_prefix("chats|") {
-                    if let Ok(mut s) = s_ipc.lock() {
-                        s.google_chats = combined::parse_google_report(rest);
-                    }
-                    c_ipc.request_repaint();
-                } else if let Some(rest) = body.strip_prefix("msgs|") {
-                    if let Some(conv) = combined::parse_google_messages(rest) {
-                        if let Ok(mut s) = s_ipc.lock() {
-                            s.google_conv = Some((conv, Instant::now()));
-                        }
-                    }
-                    c_ipc.request_repaint();
-                } else if let Some(rest) = body.strip_prefix("send|") {
-                    let (flag, why) = rest.split_once('|').unwrap_or((rest, ""));
-                    if let Ok(mut s) = s_ipc.lock() {
-                        s.send_result = Some((flag == "ok", why.chars().take(300).collect()));
-                    }
-                    c_ipc.request_repaint();
-                } else if body.starts_with("listready|") {
-                    if let Ok(mut s) = s_ipc.lock() {
-                        s.list_ready = true;
-                    }
-                    c_ipc.request_repaint();
-                } else if let Some(rest) = body.strip_prefix("action|") {
-                    let mut parts = rest.splitn(3, '|');
-                    let ok = parts.next() == Some("ok");
-                    let act = parts.next().unwrap_or("").to_owned();
-                    let text: String = parts.next().unwrap_or("").chars().take(120).collect();
-                    if let Ok(mut s) = s_ipc.lock() {
-                        s.action_result = Some((ok, act, text));
-                    }
-                    c_ipc.request_repaint();
                 }
-            })
-            .with_on_page_load_handler(move |event, url| {
-                if let Ok(mut s) = s_load.lock() {
-                    match event {
-                        PageLoadEvent::Started => {
-                            s.loading = true;
-                            // A fresh page: keep it out of sight until its list is hidden again.
-                            s.list_ready = false;
-                            s.load_started = Some(Instant::now());
-                        }
-                        PageLoadEvent::Finished => {
-                            s.loading = false;
-                            s.loaded_once = true;
-                            s.loaded_at = Some(Instant::now());
-                            s.loads += 1;
-                        }
-                    }
-                    s.url = url;
-                }
-                c_load.request_repaint();
-            })
-            .with_document_title_changed_handler(move |title| {
-                if let Ok(mut s) = s_title.lock() {
-                    s.page_title = title;
-                }
-                c_title.request_repaint();
-            })
-            // Links in conversations open in the person's normal browser, not inside the app.
-            .with_new_window_req_handler(|url, _features| {
-                shell::open_in_browser(&url);
-                NewWindowResponse::Deny
-            })
-            // Desktop notifications for new messages; nothing else is pre-approved.
-            .with_permission_handler(|kind| match kind {
-                PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
-                _ => PermissionResponse::Default,
-            });
+                s.url = url;
+            }
+            c_load.request_repaint();
+        };
+        let title_changed = move |title: String| {
+            if let Ok(mut s) = s_title.lock() {
+                s.page_title = title;
+            }
+            c_title.request_repaint();
+        };
+        #[cfg(target_os = "linux")]
+        let result = WebView::new(frame, px, crate::data_dir(self.screenshot.is_some()), &start_url,
+            dark, STATUS_SCRIPT, ipc, load, title_changed);
+        #[cfg(windows)]
+        let result = {
+            use wry::WebViewBuilderExtWindows;
+            let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+                // The page spends most of its time out of sight now (its chats are drawn by the
+                // app), so keep its timers and updates at full speed while it's hidden. wry's own
+                // default switches are kept alongside.
+                .with_additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+                     --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+                )
+                .with_url(start_url)
+                .with_bounds(web_bounds(px))
+                // Shown once the page has hidden its own chat list (see `page_ready`).
+                .with_visible(false)
+                .with_background_color(bg)
+                .with_focused(false)
+                .with_clipboard(true)
+                .with_devtools(false)
+                // A tiny watcher inside the page reports whether the conversation list is showing
+                // and which conversations it lists; Google Messages switches screens without
+                // reloading, so the address alone can't be trusted.
+                .with_initialization_script(STATUS_SCRIPT)
+                .with_ipc_handler(move |req| ipc(req.body()))
+                .with_on_page_load_handler(load)
+                .with_document_title_changed_handler(title_changed)
+                // Links in conversations open in the person's normal browser, not inside the app.
+                .with_new_window_req_handler(|url, _features| {
+                    shell::open_in_browser(&url);
+                    NewWindowResponse::Deny
+                })
+                // Desktop notifications for new messages; nothing else is pre-approved.
+                .with_permission_handler(|kind| match kind {
+                    PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
+                    _ => PermissionResponse::Default,
+                });
 
-        match builder.build_as_child(frame) {
+            builder.build_as_child(frame)
+        };
+        match result {
             Ok(webview) => {
                 self.web_mode = 0;
+                #[cfg(windows)]
                 if self.screenshot.is_some() {
                     // The check run says whether real typing's channel answers.
                     use wry::WebViewExtWindows;
@@ -527,6 +559,7 @@ impl DeskApp {
             Source::Messages => {
                 if let Some(wv) = &self.webview {
                     let _ = wv.clear_all_browsing_data();
+                    #[cfg(windows)]
                     let _ = wv.load_url(crate::HOME_URL);
                 }
                 self.fresh_shared();
@@ -761,7 +794,7 @@ impl DeskApp {
                     let system_dark = ui.ctx().theme() == egui::Theme::Dark;
                     for (i, t) in theme::THEMES.iter().enumerate() {
                         let p = theme::palette(i, system_dark);
-                        let label = if i == theme::SYSTEM { "System (Windows light or dark)" } else { t.name };
+                        let label = if i == theme::SYSTEM { "System (light or dark)" } else { t.name };
                         ui.horizontal(|ui| {
                             // Two swatches: the list colour and the accent.
                             let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 14.0), Sense::hover());
@@ -794,7 +827,11 @@ impl DeskApp {
         let dark = self.palette(ctx).dark;
         if self.web_theme_sent != Some(dark) {
             if let Some(wv) = &self.webview {
+                #[cfg(target_os = "linux")]
+                wv.set_dark(dark);
+                #[cfg(windows)]
                 use wry::WebViewExtWindows;
+                #[cfg(windows)]
                 let _ = wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
                 self.web_theme_sent = Some(dark);
             }
@@ -1110,7 +1147,7 @@ impl DeskApp {
                 } else {
                     format!("Archived Signal chats ({archived_count})")
                 };
-                let archive_label = egui::RichText::new(format!("{}  {label}", if show_archived { "▾" } else { "▸" })).size(12.5).color(ui.visuals().weak_text_color());
+                let archive_label = egui::RichText::new(format!("{}  {label}", if show_archived { "▼" } else { "▶" })).size(12.5).color(ui.visuals().weak_text_color());
                 if ui.add(egui::Button::new(archive_label).frame(false)).clicked() {
                     self.show_archived = !show_archived;
                 }
@@ -1270,7 +1307,7 @@ impl DeskApp {
                                         .truncate(),
                                 );
                             });
-                            let x = egui::Button::new(egui::RichText::new("✕").size(13.0))
+                            let x = egui::Button::new(egui::RichText::new("×").size(13.0))
                                 .frame(false)
                                 .corner_radius(13)
                                 .min_size(egui::vec2(26.0, 26.0));
@@ -1634,21 +1671,26 @@ impl DeskApp {
                     s.send_result = None;
                     s.send_fallback = None;
                 }
-                self.google_fallback = Some((old, plain));
-                // Real typing, through the browser's own input.
-                use wry::WebViewExtWindows;
-                let shared = self.shared.clone();
-                let ctx = ui.ctx().clone();
-                let to = reply.map(|r| cdp::ReplyTo { key: r.key, from_end: r.from_end, snippet: r.text });
-                cdp::google_send(wv.webview(), id.to_owned(), text.clone(), to, move |outcome| {
-                    if let Ok(mut s) = shared.lock() {
-                        match outcome {
-                            cdp::Outcome::Done(ok, why) => s.send_result = Some((ok, why.chars().take(300).collect())),
-                            cdp::Outcome::Fallback { reply_opened } => s.send_fallback = Some(reply_opened),
+                #[cfg(target_os = "linux")]
+                wv.evaluate_script(&old);
+                #[cfg(windows)]
+                {
+                    self.google_fallback = Some((old, plain));
+                    // Real typing, through the browser's own input.
+                    use wry::WebViewExtWindows;
+                    let shared = self.shared.clone();
+                    let ctx = ui.ctx().clone();
+                    let to = reply.map(|r| cdp::ReplyTo { key: r.key, from_end: r.from_end, snippet: r.text });
+                    cdp::google_send(wv.webview(), id.to_owned(), text.clone(), to, move |outcome| {
+                        if let Ok(mut s) = shared.lock() {
+                            match outcome {
+                                cdp::Outcome::Done(ok, why) => s.send_result = Some((ok, why.chars().take(300).collect())),
+                                cdp::Outcome::Fallback { reply_opened } => s.send_fallback = Some(reply_opened),
+                            }
                         }
-                    }
-                    ctx.request_repaint();
-                });
+                        ctx.request_repaint();
+                    });
+                }
                 self.google_sending = Some((text, Instant::now()));
                 self.google_notice = None;
             }
@@ -1712,7 +1754,7 @@ impl DeskApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Settings").family(bold()).size(21.0).color(ui.visuals().strong_text_color()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let x = egui::Button::new(egui::RichText::new("✕").size(14.0))
+                        let x = egui::Button::new(egui::RichText::new("×").size(14.0))
                             .frame(false)
                             .corner_radius(14)
                             .min_size(egui::vec2(28.0, 28.0));
@@ -1989,15 +2031,20 @@ impl DeskApp {
             ui.add_space(ui.available_height() * 0.25);
             draw_logo(ui, 56.0);
             ui.add_space(12.0);
-            ui.heading("The Windows web engine couldn't start");
-            ui.add_space(6.0);
-            ui.label("Google Messages uses Microsoft Edge WebView2, which comes with Windows 10 and 11.");
-            ui.label("If it's missing, install the free WebView2 Runtime from Microsoft, then reopen the app.");
-            ui.add_space(10.0);
-            if ui.button("Get the WebView2 Runtime").clicked() {
-                shell::open_in_browser("https://developer.microsoft.com/microsoft-edge/webview2/");
+            #[cfg(target_os = "linux")]
+            ui.heading("WebKitGTK couldn’t start Google Messages");
+            #[cfg(windows)]
+            {
+                ui.heading("The Windows web engine couldn't start");
+                ui.add_space(6.0);
+                ui.label("Google Messages uses Microsoft Edge WebView2, which comes with Windows 10 and 11.");
+                ui.label("If it's missing, install the free WebView2 Runtime from Microsoft, then reopen the app.");
+                ui.add_space(10.0);
+                if ui.button("Get the WebView2 Runtime").clicked() {
+                    shell::open_in_browser("https://developer.microsoft.com/microsoft-edge/webview2/");
+                }
+                ui.add_space(10.0);
             }
-            ui.add_space(10.0);
             ui.label(egui::RichText::new(err).small().weak());
         });
     }
@@ -2140,6 +2187,8 @@ impl DeskApp {
 impl eframe::App for DeskApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "linux")]
+        crate::linux::pump(&ctx);
         let pal = self.palette(&ctx);
         let (bar_fill, list_fill) = (pal.bar, pal.list);
 
@@ -2294,19 +2343,14 @@ impl eframe::App for DeskApp {
             ((rect.width() * ppp).round() as i32).max(1),
             ((rect.height() * ppp).round() as i32).max(1),
         ];
-        let bounds = wry::Rect {
-            position: PhysicalPosition::new(px[0], px[1]).into(),
-            size: PhysicalSize::new(px[2] as u32, px[3] as u32).into(),
-        };
-
-        if self.webview.is_none() && self.webview_error.is_none() && self.is_on(Source::Messages) {
-            self.create_webview(frame, &ctx, bounds);
+        if !self.sample_chats && self.webview.is_none() && self.webview_error.is_none() && self.is_on(Source::Messages) {
+            self.create_webview(frame, &ctx, px);
             self.last_bounds = Some(px);
         }
         let resized = self.last_bounds != Some(px);
         if resized && !matches!(self.view, View::GoogleChat(_)) {
             if let Some(wv) = &self.webview {
-                let _ = wv.set_bounds(bounds);
+                let _ = wv.set_bounds(web_bounds(px));
             }
         }
         self.last_bounds = Some(px);
@@ -2322,15 +2366,12 @@ impl eframe::App for DeskApp {
         if let Some(wv) = &self.webview {
             if mode == 2 {
                 // Off the window's left edge, the same size, so the page lays out as normal.
-                let off = wry::Rect {
-                    position: PhysicalPosition::new(-(px[2] + 200), px[1]).into(),
-                    size: PhysicalSize::new(px[2] as u32, px[3] as u32).into(),
-                };
+                let off = web_bounds([-(px[2] + 200), px[1], px[2], px[3]]);
                 if self.web_mode != 2 || resized {
                     let _ = wv.set_bounds(off);
                 }
             } else if self.web_mode == 2 {
-                let _ = wv.set_bounds(bounds);
+                let _ = wv.set_bounds(web_bounds(px));
             }
             if mode != self.web_mode {
                 if self.web_mode == 1 {
@@ -3370,7 +3411,7 @@ fn compose_preview(ui: &mut egui::Ui, pal: &Palette, url: &str, shown: &Shown) -
                         }
                     }
                 });
-                let x = egui::Button::new(egui::RichText::new("✕").size(13.0)).frame(false).corner_radius(13).min_size(egui::vec2(26.0, 26.0));
+                let x = egui::Button::new(egui::RichText::new("×").size(13.0)).frame(false).corner_radius(13).min_size(egui::vec2(26.0, 26.0));
                 if ui.add(x).on_hover_text("Send without the preview").clicked() {
                     close = true;
                 }
@@ -3494,6 +3535,8 @@ fn signal_dir() -> PathBuf {
 /// and only when the person confirmed it in Settings.
 fn forget_signal_folder() {
     let dir = signal_dir();
+    #[cfg(target_os = "linux")]
+    signal::secret::forget(&dir);
     let aside = dir.with_file_name(format!("Signal-reset-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let target = if std::fs::rename(&dir, &aside).is_ok() { aside } else { dir };
     let _ = std::fs::remove_dir_all(target);
@@ -3620,6 +3663,7 @@ fn fill_samples(shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_googl
 }
 
 /// Use the fonts Windows already has (Segoe UI, Consolas) instead of bundling fonts in the app.
+#[cfg(windows)]
 fn use_windows_fonts(ctx: &egui::Context) {
     let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("Fonts");
     let mut fonts = egui::FontDefinitions::empty();
@@ -3680,6 +3724,9 @@ pub fn run(args: Args) -> i32 {
         APP_NAME,
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            crate::linux::fonts(&cc.egui_ctx);
+            #[cfg(windows)]
             use_windows_fonts(&cc.egui_ctx);
             Ok(Box::new(DeskApp::new(&cc.egui_ctx, args)))
         }),

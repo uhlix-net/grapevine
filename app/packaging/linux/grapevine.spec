@@ -1,8 +1,12 @@
 Name:           grapevine
 Version:        %{app_version}
-Release:        2%{?dist}
-Summary:        Small native desktop window for Google Messages for Web
-License:        MIT
+Release:        3%{?dist}
+Summary:        Combined desktop inbox for Google Messages and Signal
+License:        AGPL-3.0-only
+Requires:       /usr/bin/secret-tool, fontconfig, dejavu-sans-fonts, libxkbcommon-x11, libXcursor, libXi, libXrandr, libGL.so.1()(64bit), libEGL.so.1()(64bit)
+Requires:       /usr/bin/xdg-open
+Recommends:     google-noto-emoji-color-fonts
+Recommends:     xorg-x11-server-Xwayland
 URL:            https://messages.google.com/web/
 ExclusiveArch:  x86_64
 
@@ -21,9 +25,8 @@ Source3:        grapevine.metainfo.xml
 %global __strip /bin/true
 
 %description
-Grapevine shows Google Messages for Web in its own small window, using the
-WebKitGTK engine your system already provides instead of bundling a browser.
-Sign in once and your phone stays paired; links open in your normal browser.
+Grapevine combines Google Messages and Signal in one searchable inbox.
+It uses WebKitGTK for Google pairing and the desktop keyring for Signal.
 
 %prep
 
@@ -42,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 23 2026 Grapevine builder - 0.4.0-3
+- Share the desktop inbox, Signal support, chat controls and settings with Windows.
+
 * Wed Dec 23 2026 Grapevine builder - 0.4.0-2
 - Rebuild the Linux desktop client from the current 0.4.0 source.
 

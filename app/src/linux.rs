@@ -1,116 +1,284 @@
-//! Linux window: a GTK 3 window with a slim top bar, and the messages page shown by
-//! WebKitGTK, the web engine the distribution already provides.
-//!
-//! Built against WebKitGTK 4.1 by default (Red Hat Enterprise Linux 10 with EPEL, Fedora) and
-//! against WebKitGTK 4.0 with the `webkit40` feature (Red Hat Enterprise Linux 9).
-
-use std::cell::Cell;
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
-#[allow(unused_imports)]
-use gdk::prelude::*;
-use gtk::prelude::*;
-use gtk::{gdk, gdk_pixbuf, glib};
+//! WebKitGTK child of the shared egui window. Both toolkits use the X11
+//! backend (XWayland on a Wayland desktop), on the same UI thread.
+use crate::shell;
+use eframe::egui;
+use glib::translate::{from_glib_full, ToGlibPtr};
+use gtk::{gdk, gio, glib, prelude::*};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use webkit2gtk::{
     CookieManagerExt, CookiePersistentStorage, LoadEvent, NavigationPolicyDecision,
     NavigationPolicyDecisionExt, NotificationPermissionRequest, PermissionRequestExt,
-    PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, WebContext, WebView,
-    WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+    PolicyDecisionExt, PolicyDecisionType, SettingsExt as WebSettingsExt, URIRequestExt, UserContentInjectedFrames,
+    UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext, WebViewExt,
+    WebsiteDataManager, WebsiteDataManagerExt, WebsiteDataManagerExtManual,
 };
 
-use crate::{page_looks_connected, parse_unread, shell, Args, APP_NAME, HOME_URL, ZOOM_STEPS};
-
-/// glib changed how a repeating timer says "keep going" between the two toolkit versions.
-#[cfg(feature = "webkit40")]
-fn keep_going(yes: bool) -> glib::Continue {
-    glib::Continue(yes)
-}
-#[cfg(not(feature = "webkit40"))]
-fn keep_going(yes: bool) -> glib::ControlFlow {
-    if yes { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+pub enum PageLoadEvent {
+    Started,
+    Finished,
 }
 
-struct Bar {
-    window: gtk::Window,
-    webview: WebView,
-    dot: gtk::Label,
-    status: gtk::Label,
-    zoom_label: gtk::Label,
-    zoom_index: Cell<usize>,
-    unread: Cell<u32>,
-    loading: Cell<bool>,
-    loaded_at: Cell<Option<Instant>>,
+extern "C" {
+    fn gdk_x11_window_foreign_new_for_display(
+        display: *mut gdk::ffi::GdkDisplay,
+        window: x11::xlib::Window,
+    ) -> *mut gdk::ffi::GdkWindow;
 }
 
-impl Bar {
-    /// Grey while loading, amber until signed in and paired, green (or blue with unread) after.
-    fn refresh(&self) {
-        let uri = self.webview.uri().map(|u| u.to_string()).unwrap_or_default();
-        let connected = page_looks_connected(&uri);
-        let unread = self.unread.get();
-        let (color, text) = if self.loading.get() && !connected {
-            ("#9aa0a6", "Loading…".to_owned())
-        } else if !connected {
-            ("#f29900", "Sign in or pair your phone to start".to_owned())
-        } else if unread > 0 {
-            ("#1a73e8", format!("{unread} unread"))
-        } else {
-            ("#1e8e3e", "Connected".to_owned())
-        };
-        self.dot.set_markup(&format!("<span foreground=\"{color}\" size=\"large\">●</span>"));
-        self.status.set_text(&text);
+fn parent(frame: &eframe::Frame) -> Result<gdk::Window, String> {
+    let RawWindowHandle::Xlib(handle) = frame.window_handle().map_err(|e| e.to_string())?.as_raw()
+    else {
+        return Err("Grapevine requires X11 or XWayland".into());
+    };
+    let display = gdk::Display::default().ok_or("No display")?;
+    // GTK is initialized with the X11 backend before eframe starts. GDK returns
+    // an owned wrapper for the existing winit window, not ownership of its XID.
+    let window: Option<gdk::Window> = unsafe {
+        from_glib_full(gdk_x11_window_foreign_new_for_display(
+            display.to_glib_none().0,
+            handle.window,
+        ))
+    };
+    window.ok_or_else(|| "Cannot embed WebKitGTK".into())
+}
+
+pub fn save_window_png(frame: &eframe::Frame, path: &Path) -> Result<(), String> {
+    let win = parent(frame)?;
+    win.pixbuf(0, 0, win.width(), win.height())
+        .ok_or("No window image")?
+        .savev(path, "png", &[])
+        .map_err(|e| e.to_string())
+}
+
+pub struct WebView {
+    host: gtk::Window,
+    parent: gdk::Window,
+    page: webkit2gtk::WebView,
+    manager: WebsiteDataManager,
+}
+
+impl Drop for WebView {
+    fn drop(&mut self) {
+        self.page.stop_loading();
+        self.host.close();
     }
+}
 
-    fn set_zoom(&self, index: usize) {
-        let i = index.min(ZOOM_STEPS.len() - 1);
-        self.zoom_index.set(i);
-        self.webview.set_zoom_level(ZOOM_STEPS[i]);
-        self.zoom_label.set_text(&format!("{:.0}%", ZOOM_STEPS[i] * 100.0));
-    }
-
-    fn title_changed(&self, quiet: bool) {
-        let title = self.webview.title().map(|t| t.to_string()).unwrap_or_default();
-        let unread = parse_unread(&title);
-        if unread > self.unread.get() && !self.window.is_active() && !quiet {
-            self.window.set_urgency_hint(true);
+impl WebView {
+    pub fn new(
+        frame: &eframe::Frame,
+        px: [i32; 4],
+        data: PathBuf,
+        url: &str,
+        dark: bool,
+        script: &str,
+        ipc: impl Fn(&str) + 'static,
+        load: impl Fn(PageLoadEvent, String) + 'static,
+        title: impl Fn(String) + 'static,
+    ) -> Result<Self, String> {
+        let parent = parent(frame)?;
+        std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+        let data_s = data.to_string_lossy().to_string();
+        let cache_s = data.join("cache").to_string_lossy().to_string();
+        let manager = WebsiteDataManager::builder()
+            .base_data_directory(data_s.as_str())
+            .base_cache_directory(cache_s.as_str())
+            .build();
+        // Keep the sign-in between launches (WebKitGTK forgets cookies unless told where to keep them).
+        if let Some(cookies) = manager.cookie_manager() {
+            let file = data.join("cookies.sqlite").to_string_lossy().to_string();
+            cookies.set_persistent_storage(&file, CookiePersistentStorage::Sqlite);
         }
-        self.unread.set(unread);
-        let window_title = if unread > 0 { format!("({unread}) {APP_NAME}") } else { APP_NAME.to_owned() };
-        self.window.set_title(&window_title);
-        self.refresh();
+        let context = WebContext::with_website_data_manager(&manager);
+        let webview = webkit2gtk::WebView::with_context(&context);
+        if let Some(settings) = WebViewExt::settings(&webview) {
+            settings.set_enable_developer_extras(false);
+            settings.set_javascript_can_access_clipboard(true);
+        }
+        let content = webview
+            .user_content_manager()
+            .ok_or("No WebKit script manager")?;
+        content.connect_script_message_received(Some("grapevine"), move |_, msg| {
+            if let Some(value) = msg.js_value() {
+                ipc(&value.to_string());
+            }
+        });
+        if !content.register_script_message_handler("grapevine") {
+            return Err("WebKit message channel unavailable".into());
+        }
+        let source = format!("window.ipc = window.webkit.messageHandlers.grapevine;\n{script}");
+        content.add_script(&UserScript::new(
+            &source,
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::Start,
+            &["https://messages.google.com/*"],
+            &[],
+        ));
+        webview.connect_load_changed(move |page, event| {
+            let event = match event {
+                LoadEvent::Started => PageLoadEvent::Started,
+                LoadEvent::Finished => PageLoadEvent::Finished,
+                _ => return,
+            };
+            load(event, page.uri().map(|s| s.to_string()).unwrap_or_default());
+        });
+        webview
+            .connect_title_notify(move |page| title(page.title().map(|s| s.to_string()).unwrap_or_default()));
+        // Links in conversations open in the person's normal browser, not inside the app.
+        webview.connect_decide_policy(|_, decision, kind| {
+            if kind == PolicyDecisionType::NewWindowAction {
+                if let Some(nav) = decision.downcast_ref::<NavigationPolicyDecision>() {
+                    #[allow(unused_mut)]
+                    if let Some(mut action) = nav.navigation_action() {
+                        if let Some(uri) = action.request().and_then(|r| r.uri()) {
+                            shell::open_in_browser(uri.as_str());
+                        }
+                    }
+                }
+                decision.ignore();
+                return true;
+            }
+            false
+        });
+        // Desktop notifications for new messages; other requests get WebKit's normal answer.
+        webview.connect_permission_request(|_, request| {
+            if request.is::<NotificationPermissionRequest>() {
+                request.allow();
+                return true;
+            }
+            false
+        });
+
+        let host = gtk::Window::new(gtk::WindowType::Popup);
+        host.add(&webview);
+        webview.show();
+        WidgetExt::realize(&host);
+        let child = host.window().ok_or("No WebKit child window")?;
+        child.reparent(&parent, px[0], px[1]);
+        let view = Self {
+            parent,
+            host,
+            page: webview,
+            manager,
+        };
+        view.set_bounds(px);
+        view.set_dark(dark);
+        view.page.load_uri(url);
+        Ok(view)
+    }
+
+    pub fn set_bounds(&self, [x, y, w, h]: [i32; 4]) {
+        self.host.resize(w, h);
+        self.host.move_(x, y);
+    }
+    pub fn set_visible(&self, visible: bool) {
+        self.host.set_visible(visible);
+    }
+    pub fn focus(&self) {
+        if self.host.is_visible() {
+            self.page.grab_focus();
+            if let Some(win) = self.host.window() {
+                win.focus(0);
+            }
+        }
+    }
+    pub fn focus_parent(&self) {
+        self.parent.focus(0);
+    }
+    pub fn set_dark(&self, dark: bool) {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_property("gtk-application-prefer-dark-theme", &dark);
+        }
+    }
+    pub fn reload(&self) {
+        self.page.reload();
+    }
+    pub fn zoom(&self, level: f64) {
+        self.page.set_zoom_level(level);
+    }
+    pub fn url(&self) -> Result<String, ()> {
+        self.page.uri().map(|s| s.to_string()).ok_or(())
+    }
+    pub fn evaluate_script(&self, js: &str) {
+        if self
+            .url()
+            .is_ok_and(|u| u.starts_with("https://messages.google.com/"))
+        {
+            #[allow(deprecated)]
+            self.page
+                .run_javascript(js, None::<&gio::Cancellable>, |_| {});
+        }
+    }
+    pub fn clear_all_browsing_data(&self) {
+        let page = glib::SendWeakRef::from(self.page.downgrade());
+        self.page.load_uri("about:blank");
+        self.manager.clear(
+            webkit2gtk::WebsiteDataTypes::ALL,
+            glib::TimeSpan::from_seconds(0),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if result.is_ok() {
+                    if let Some(page) = page.upgrade() {
+                        page.load_uri(crate::HOME_URL);
+                    }
+                } else {
+                    eprintln!("WebKit could not clear Google Messages data");
+                }
+            },
+        );
     }
 }
 
-fn make_webview(data: &PathBuf) -> WebView {
-    let data_s = data.to_string_lossy().to_string();
-    let cache_s = data.join("cache").to_string_lossy().to_string();
-    let manager = WebsiteDataManager::builder()
-        .base_data_directory(data_s.as_str())
-        .base_cache_directory(cache_s.as_str())
-        .build();
-    // Keep the sign-in between launches (WebKitGTK forgets cookies unless told where to keep them).
-    if let Some(cookies) = manager.cookie_manager() {
-        let file = data.join("cookies.sqlite").to_string_lossy().to_string();
-        cookies.set_persistent_storage(&file, CookiePersistentStorage::Sqlite);
+pub fn pump(ctx: &egui::Context) {
+    // Bound the work so a busy page cannot starve native input.
+    for _ in 0..64 {
+        if !gtk::events_pending() {
+            break;
+        }
+        gtk::main_iteration_do(false);
     }
-    let context = WebContext::with_website_data_manager(&manager);
-    let webview = WebView::with_context(&context);
-    if let Some(settings) = WebViewExt::settings(&webview) {
-        settings.set_enable_developer_extras(false);
-        settings.set_javascript_can_access_clipboard(true);
-    }
-    webview
+    ctx.request_repaint_after(Duration::from_millis(32));
 }
 
-fn button(label: &str, tip: &str) -> gtk::Button {
-    let b = gtk::Button::with_label(label);
-    b.set_tooltip_text(Some(tip));
-    b.set_relief(gtk::ReliefStyle::None);
-    b
+pub fn fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, pattern) in [
+        ("symbols", "DejaVu Sans"),
+        ("emoji", "Noto Color Emoji"),
+        ("bold", "sans-serif:style=Bold"),
+    ] {
+        let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", pattern])
+            .output()
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(String::from_utf8_lossy(&out.stdout).as_ref()) else {
+            continue;
+        };
+        fonts.font_data.insert(
+            name.into(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        if name != "bold" {
+            fonts
+                .families
+                .get_mut(&egui::FontFamily::Proportional)
+                .unwrap()
+                .insert(1, name.into());
+        } else {
+            let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+            family.insert(0, name.into());
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(name.into()), family);
+            crate::desktop::BOLD_FONT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    ctx.set_fonts(fonts);
 }
-
 /// With NVIDIA's own graphics driver, WebKitGTK's newer way of handing pictures to the screen
 /// often leaves the page blank or white (common on gaming setups like Bazzite). Use its
 /// older, reliable path there, unless the person set this themselves.
@@ -123,169 +291,14 @@ fn avoid_blank_page_on_nvidia() {
     }
 }
 
-pub fn run(args: Args) -> i32 {
+pub fn run(args: crate::Args) -> i32 {
     avoid_blank_page_on_nvidia();
+    std::env::set_var("GDK_BACKEND", "x11");
+    std::env::set_var("GDK_SCALE", "1");
     glib::set_prgname(Some("grapevine"));
     if gtk::init().is_err() {
-        eprintln!("{APP_NAME} needs a graphical desktop session to start.");
+        eprintln!("Grapevine needs X11 or XWayland.");
         return 1;
     }
-    let quiet = args.screenshot.is_some();
-
-    let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_title(APP_NAME);
-    window.set_default_size(1100, 760);
-    window.set_size_request(480, 400);
-    window.set_icon_name(Some("grapevine"));
-    let (rgba, n) = crate::icon_rgba();
-    let pixbuf = gdk_pixbuf::Pixbuf::from_mut_slice(rgba, gdk_pixbuf::Colorspace::Rgb, true, 8, n as i32, n as i32, n as i32 * 4);
-    window.set_icon(Some(&pixbuf));
-    if quiet {
-        // Checks open without taking focus (not lowered: some Linux desktops stop drawing it).
-        window.set_focus_on_map(false);
-        window.set_accept_focus(false);
-    }
-
-    // --- top bar
-    let bar_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    bar_box.set_margin_start(10);
-    bar_box.set_margin_end(10);
-    bar_box.set_margin_top(4);
-    bar_box.set_margin_bottom(4);
-    let logo = gtk::Image::from_pixbuf(pixbuf.scale_simple(20, 20, gdk_pixbuf::InterpType::Bilinear).as_ref());
-    let dot = gtk::Label::new(None);
-    let status = gtk::Label::new(Some("Connecting…"));
-    status.style_context().add_class("dim-label");
-    bar_box.pack_start(&logo, false, false, 0);
-    bar_box.pack_start(&dot, false, false, 4);
-    bar_box.pack_start(&status, false, false, 0);
-
-    let plus = button("+", "Make text bigger");
-    let zoom_label = gtk::Label::new(Some("100%"));
-    zoom_label.style_context().add_class("dim-label");
-    let minus = button("−", "Make text smaller");
-    let reload = button("Reload", "Reload the page");
-    let inbox = button("Inbox", "Back to your conversations");
-    bar_box.pack_end(&plus, false, false, 0);
-    bar_box.pack_end(&zoom_label, false, false, 0);
-    bar_box.pack_end(&minus, false, false, 0);
-    bar_box.pack_end(&gtk::Separator::new(gtk::Orientation::Vertical), false, false, 4);
-    bar_box.pack_end(&reload, false, false, 0);
-    bar_box.pack_end(&inbox, false, false, 0);
-
-    // --- page
-    let data = crate::data_dir(quiet);
-    let _ = std::fs::create_dir_all(&data);
-    let webview = make_webview(&data);
-
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    vbox.pack_start(&bar_box, false, false, 0);
-    vbox.pack_start(&gtk::Separator::new(gtk::Orientation::Horizontal), false, false, 0);
-    vbox.pack_start(&webview, true, true, 0);
-    window.add(&vbox);
-
-    let bar = Rc::new(Bar {
-        window: window.clone(),
-        webview: webview.clone(),
-        dot,
-        status,
-        zoom_label,
-        zoom_index: Cell::new(4),
-        unread: Cell::new(0),
-        loading: Cell::new(true),
-        loaded_at: Cell::new(None),
-    });
-    bar.refresh();
-
-    { let b = bar.clone(); plus.connect_clicked(move |_| b.set_zoom(b.zoom_index.get() + 1)); }
-    { let b = bar.clone(); minus.connect_clicked(move |_| b.set_zoom(b.zoom_index.get().saturating_sub(1))); }
-    { let b = bar.clone(); reload.connect_clicked(move |_| b.webview.reload()); }
-    { let b = bar.clone(); inbox.connect_clicked(move |_| b.webview.load_uri(HOME_URL)); }
-
-    {
-        let b = bar.clone();
-        webview.connect_load_changed(move |_, event| {
-            match event {
-                LoadEvent::Started => b.loading.set(true),
-                LoadEvent::Finished => {
-                    b.loading.set(false);
-                    b.loaded_at.set(Some(Instant::now()));
-                }
-                _ => {}
-            }
-            b.refresh();
-        });
-    }
-    // Google Messages changes screens without reloading; WebKitGTK still reports the address.
-    { let b = bar.clone(); webview.connect_uri_notify(move |_| b.refresh()); }
-    { let b = bar.clone(); webview.connect_title_notify(move |_| b.title_changed(quiet)); }
-    {
-        let b = bar.clone();
-        window.connect_is_active_notify(move |w| {
-            if w.is_active() {
-                w.set_urgency_hint(false);
-                b.webview.grab_focus();
-            }
-        });
-    }
-
-    // Links in conversations open in the person's normal browser, not inside the app.
-    webview.connect_decide_policy(|_, decision, kind| {
-        if kind == PolicyDecisionType::NewWindowAction {
-            if let Some(nav) = decision.downcast_ref::<NavigationPolicyDecision>() {
-                #[allow(unused_mut)]
-                if let Some(mut action) = nav.navigation_action() {
-                    if let Some(uri) = action.request().and_then(|r| r.uri()) {
-                        shell::open_in_browser(uri.as_str());
-                    }
-                }
-            }
-            decision.ignore();
-            return true;
-        }
-        false
-    });
-    // Desktop notifications for new messages; other requests get WebKit's normal answer.
-    webview.connect_permission_request(|_, request| {
-        if request.is::<NotificationPermissionRequest>() {
-            request.allow();
-            return true;
-        }
-        false
-    });
-
-    window.connect_destroy(|_| gtk::main_quit());
-    window.show_all();
-    webview.load_uri(&args.start_url);
-    if !quiet {
-        webview.grab_focus();
-    }
-
-    let exit_code = Rc::new(Cell::new(0));
-    if let Some(path) = args.screenshot.clone() {
-        let b = bar.clone();
-        let code = exit_code.clone();
-        let started = Instant::now();
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let settled = b.loaded_at.get().is_some_and(|t| t.elapsed() >= Duration::from_millis(2500));
-            if !settled && started.elapsed() < Duration::from_secs(20) {
-                return keep_going(true);
-            }
-            let saved = b
-                .window
-                .window()
-                .and_then(|gw| gw.pixbuf(0, 0, gw.width(), gw.height()))
-                .map(|pb| pb.savev(&path, "png", &[]).is_ok())
-                .unwrap_or(false);
-            if !saved {
-                eprintln!("screenshot failed: the desktop did not hand over the window's picture");
-                code.set(1);
-            }
-            gtk::main_quit();
-            keep_going(false)
-        });
-    }
-
-    gtk::main();
-    exit_code.get()
+    crate::desktop::run(args)
 }

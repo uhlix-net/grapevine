@@ -16,7 +16,7 @@ use crate::linkpreview::{self, Card, Previews, Shown};
 use crate::protocols::{self, BadgeShape, Enabled};
 use crate::signal::{self, Command, Link, QuoteRef, SignalHandle};
 use crate::theme::{self, Palette};
-use crate::{capture, cdp, parse_unread, shell, Args, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
+use crate::{capture, cdp, parse_unread, shell, Args, SettingsTab, APP_NAME, STATUS_SCRIPT, ZOOM_STEPS};
 
 const GREEN: Color32 = Color32::from_rgb(30, 142, 62);
 const AMBER: Color32 = Color32::from_rgb(242, 153, 0);
@@ -184,7 +184,7 @@ struct DeskApp {
     sample_google: bool,
     /// Which chat services are turned on (Settings).
     enabled: Enabled,
-    options_open: bool,
+    settings_tab: Option<SettingsTab>,
     /// A service whose "Start over" is waiting to be confirmed.
     confirm_reset: Option<Source>,
     /// A Signal worker that was asked to stop, and whether its data is forgotten once it has.
@@ -210,7 +210,7 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_options } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, settings_tab } =
             args;
         let sample_google = sample_google && sample_chats;
         // Checks run with every service on and never change the saved choice.
@@ -291,7 +291,7 @@ impl DeskApp {
             google_fallback: None,
             sample_google,
             enabled,
-            options_open: show_options,
+            settings_tab,
             confirm_reset: None,
             signal_stopping: None,
             // The sample Signal chat shows a reply being written, for the check picture.
@@ -861,7 +861,7 @@ impl DeskApp {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().button_padding.x = 6.0;
             if ui.button("⚙  Settings").clicked() {
-                self.options_open = true;
+                self.settings_tab = Some(SettingsTab::MessagingApps);
                 self.confirm_reset = None;
             }
             let dark = self.palette(ui.ctx()).dark;
@@ -1128,7 +1128,7 @@ impl DeskApp {
             }
             if protocols::ALL.iter().all(|p| !self.is_on(p.source)) {
                 if hint_button(ui, "Every chat service is turned off.", "Open Settings") {
-                    self.options_open = true;
+                    self.settings_tab = Some(SettingsTab::MessagingApps);
                 }
             }
             if !messages_connected && self.webview_error.is_none() && self.is_on(Source::Messages) {
@@ -1245,7 +1245,7 @@ impl DeskApp {
             // The message being replied to, above the box; × or Escape cancels the reply.
             if let Some(r) = self.reply_to.clone() {
                 let cancel_key =
-                    !self.options_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    self.settings_tab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 let mut cancel = cancel_key;
                 let v = ui.visuals().clone();
                 let resp = egui::Frame::new()
@@ -1672,7 +1672,7 @@ impl DeskApp {
                 ui.label(egui::RichText::new("Turn one on in Settings to see its chats here.").weak());
                 ui.add_space(18.0);
                 if primary_button(ui, pal, true, "⚙  Open Settings").clicked() {
-                    self.options_open = true;
+                    self.settings_tab = Some(SettingsTab::MessagingApps);
                 }
                 return;
             }
@@ -1693,8 +1693,7 @@ impl DeskApp {
         });
     }
 
-    /// Settings: turn each chat service on or off, or start one over.
-    fn options_dialog(&mut self, ctx: &egui::Context) {
+    fn settings_dialog(&mut self, ctx: &egui::Context, mut tab: SettingsTab) {
         let pal = self.palette(ctx);
         let mut close = false;
         let mut changes: Vec<(Source, bool)> = Vec::new();
@@ -1722,14 +1721,42 @@ impl DeskApp {
                         }
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let width = (ui.available_width() - 4.0) / 2.0;
+                    for (target, label) in [
+                        (SettingsTab::MessagingApps, "Messaging Apps"),
+                        (SettingsTab::About, "About"),
+                    ] {
+                        let active = target == tab;
+                        let color = if active { pal.accent } else { ui.visuals().text_color() };
+                        let text = egui::RichText::new(label).family(bold()).size(14.0).color(color);
+                        let mut button = egui::Button::new(text).frame_when_inactive(active).corner_radius(9);
+                        if active {
+                            button = button.fill(theme::selected_row(pal));
+                        }
+                        if ui.add_sized([width, 36.0], button).clicked() && !active {
+                            tab = target;
+                            self.settings_tab = Some(target);
+                            self.confirm_reset = None;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                // Keep the tabs and Done button stationary, even on short windows.
+                let height = (ctx.content_rect().height() - 210.0).clamp(120.0, 465.0);
                 egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 158.0).max(120.0))
-                    .auto_shrink([false, true])
+                    .id_salt(tab)
+                    .max_height(height)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if tab == SettingsTab::About {
+                            about_panel(ui, pal, height);
+                            return;
+                        }
                         self.theme_picker(ui);
-                        ui.label(egui::RichText::new("Chat services").size(13.0).weak());
-                        ui.add_space(12.0);
+                        ui.add_space(4.0);
                         for p in protocols::ALL {
                             let mut on = self.is_on(p.source);
                             let (color, status) = self.status(p.source, blue);
@@ -1816,8 +1843,7 @@ impl DeskApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "A service that's off is stopped and hidden with all its chats. Its sign-in and pairing stay \
-                                     on this computer, so turning it back on carries on where you left off.",
+                                    "Turning off an app hides its chats but keeps it linked to this computer.",
                                 )
                                 .size(12.0)
                                 .weak(),
@@ -1840,14 +1866,14 @@ impl DeskApp {
         }
         if let Some(source) = reset {
             self.confirm_reset = None;
-            self.options_open = false;
+            self.settings_tab = None;
             if self.screenshot.is_none() {
                 self.reset_protocol(source);
             }
             return;
         }
         if close || modal.should_close() {
-            self.options_open = false;
+            self.settings_tab = None;
             self.confirm_reset = None;
         }
     }
@@ -2289,7 +2315,7 @@ impl eframe::App for DeskApp {
         // Google chat drawn by the app, and hidden otherwise. (The page is a window of its own
         // that would cover the Settings dialog, so it steps aside while that's open.)
         let mode: u8 = match self.view {
-            View::Web if self.page_ready(&ctx) && !self.options_open => 1,
+            View::Web if self.page_ready(&ctx) && self.settings_tab.is_none() => 1,
             View::GoogleChat(_) => 2,
             _ => 0,
         };
@@ -2335,8 +2361,8 @@ impl eframe::App for DeskApp {
             View::GoogleChat(id) => self.google_chat(ui, &id),
             View::Home => self.home(ui),
         });
-        if self.options_open {
-            self.options_dialog(&ctx);
+        if let Some(tab) = self.settings_tab {
+            self.settings_dialog(&ctx, tab);
         }
 
         self.sync_page_list();
@@ -3423,6 +3449,21 @@ fn sample_picture(sky: [u8; 3], low: [u8; 3], ridge: [u8; 3]) -> egui::ColorImag
 
 const SAMPLE_LINK_1: &str = "https://example.org/trails/ridge-loop";
 const SAMPLE_LINK_2: &str = "https://example.com/visit/parking";
+
+fn about_panel(ui: &mut egui::Ui, pal: &Palette, height: f32) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(((height - 216.0) / 2.0).max(8.0));
+        draw_logo(ui, 68.0);
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(APP_NAME).family(bold()).size(26.0).color(ui.visuals().strong_text_color()));
+        ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(14.0).color(pal.accent));
+        ui.add_space(12.0);
+        let description = egui::RichText::new(
+            "Read, search, and reply to Google Messages and Signal chats in one desktop window."
+        ).size(14.5);
+        ui.add_sized([350.0, 54.0], egui::Label::new(description).wrap().halign(egui::Align::Center));
+    });
+}
 
 /// A neutral speech-bubble mark (not any company's logo).
 fn draw_logo(ui: &mut egui::Ui, size: f32) {

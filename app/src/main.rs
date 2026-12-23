@@ -569,6 +569,13 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();"#;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    MessagingApps,
+    About,
+}
+
 /// Command-line options.
 pub struct Args {
     /// `--screenshot <file.png>`: open quietly, save a picture of the window and quit.
@@ -589,9 +596,9 @@ pub struct Args {
     /// app's own chat screen.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub sample_google: bool,
-    /// `--show-options`: open the Options dialog at start (for checking how it looks).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub show_options: bool,
+    /// Open a Settings tab at startup for screenshot checks.
+    #[cfg(windows)]
+    pub settings_tab: Option<SettingsTab>,
 }
 
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
@@ -745,7 +752,14 @@ fn main() {
         signal_link_check: args.iter().any(|a| a == "--signal-link-check"),
         theme: arg_after(&args, "--theme"),
         sample_google: args.iter().any(|a| a == "--sample-google"),
-        show_options: args.iter().any(|a| a == "--show-options"),
+        #[cfg(windows)]
+        settings_tab: if args.iter().any(|a| a == "--show-about") {
+            Some(SettingsTab::About)
+        } else if args.iter().any(|a| a == "--show-options") {
+            Some(SettingsTab::MessagingApps)
+        } else {
+            None
+        },
     };
 
     #[cfg(windows)]

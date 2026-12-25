@@ -61,7 +61,44 @@ async function check() {
             root.append(input);
         });
         assert.deepEqual(await send("via input", 6), ["photo|6|ok|", ["", caption, "via input"]]);
-        console.log("Google photo paste checks passed.");
+        // Match WebView2: this page ignores synthetic changes and recreates
+        // the textarea when a real PNG is selected.
+        await page.evaluate(() => {
+            const input = root.querySelector("input");
+            input.value = "";
+            input.onchange = event => {
+                if (!event.isTrusted) return;
+                const old = box;
+                window.box = document.createElement("textarea");
+                old.replaceWith(box);
+                stage(input.files[0]);
+            };
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+            assertNoPreview();
+            function assertNoPreview() {
+                if (root.querySelector("mws-attachment-preview")) throw Error("Synthetic change accepted");
+            }
+        });
+        const session = await page.context().newCDPSession(page);
+        const picker = id => session.send("Runtime.evaluate", {
+            expression: 'window.__smsDeskPhotoInput(' + JSON.stringify(id) + ')',
+            awaitPromise: true, returnByValue: false,
+        });
+        assert.equal((await picker("wrong")).result.subtype, "null");
+        await page.evaluate(() => box.value = "existing");
+        assert.equal((await picker("abc")).result.subtype, "null");
+        await page.evaluate(() => box.value = "");
+        const { result } = await picker("abc");
+        assert.equal(result.subtype, "node");
+        const objectId = result.objectId;
+        await session.send("DOM.setFileInputFiles", {
+            objectId, files: [path.resolve(__dirname, "../src/icons/grapevine-v2.png")],
+        });
+        await session.send("Runtime.releaseObject", { objectId });
+        await page.evaluate(() => window.__smsDeskPhoto("abc", "native", null, null, 7));
+        assert.deepEqual(await page.evaluate(() => [results.at(-1), clicks]),
+            ["photo|7|ok|", ["", caption, "via input", "native"]]);
+        console.log("Google photo paste and trusted file selection checks passed.");
     } finally {
         await browser.close();
     }

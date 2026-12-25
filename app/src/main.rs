@@ -305,13 +305,35 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     ])].filter(usable);
   };
   // Never send a caption by itself or include an attachment left in a page draft.
-  const photoDraft = root => root.querySelector(
+  // Scope a preview to Google's composer. A decorative icon, a quote or
+  // a link thumbnail is not evidence that an attachment is ready to send.
+  const photoDraft = root => [...root.querySelectorAll(
     'mws-attachment-preview, mws-attachment-chip, mws-image-preview, mws-media-preview, ' +
-    '[data-e2e-attachment-preview], [class*="attachment-preview"], img[src^="blob:"], img[src^="data:image/"]');
-  const draftRoot = box => box && box.closest('mws-message-compose, form');
+    'mws-attachment, mws-media-attachment, [data-e2e-attachment-preview], [data-e2e-attachment]:not(button), ' +
+    '[class*="attachment-preview"], [class*="media-preview"], img[src^="blob:"], img[src^="data:image/"], ' +
+    '[style*="background-image"][style*="blob:"], button[aria-label*="remove attachment" i]'
+  )].find(e => !e.closest('mws-link-preview, mws-reply-preview, [class*="reply-preview"], [hidden], [aria-hidden="true"]') &&
+    (e.tagName !== 'IMG' || (!e.closest('button') && e.naturalWidth > 0)) &&
+    (e.getClientRects().length || e.childElementCount || e.tagName.startsWith('MWS-')));
+  const draftRoot = box => box && (box.closest('mws-message-compose, mws-message-composer, mws-compose-message, [data-e2e-message-compose]') ||
+    box.closest('form') || box.closest('mws-autosize-textarea')?.parentElement?.parentElement);
   const hasPhotoDraft = box => {
     const root = draftRoot(box);
     return root && (photoDraft(root) || [...root.querySelectorAll('input[type=file]')].some(i => i.files.length));
+  };
+  const photoPicker = root => [...root.querySelectorAll('input[type=file]')].find(i =>
+    !i.disabled && !i.capture && (!i.accept || /image\/(png|\*)|\.png/i.test(i.accept)));
+  const draftText = box => {
+    const text = normText(boxText(box));
+    return box.tagName !== 'TEXTAREA' && text === normText(box.getAttribute('placeholder')) ? '' : text;
+  };
+  // WebView2 can populate a real file input with trusted input/change events.
+  // Return the element itself so a navigation invalidates the browser handle.
+  window.__smsDeskPhotoInput = id => {
+    const box = composeBox(), root = draftRoot(box);
+    if (location.origin !== 'https://messages.google.com' || convId() !== id || !root ||
+        hasPhotoDraft(box) || draftText(box)) return null;
+    return photoPicker(root) || null;
   };
   window.__smsDeskPhoto = async (id, caption, data, reply, token) => {
     const post = (ok, why = '') => window.ipc.postMessage('photo|' + token + '|' + (ok ? 'ok' : 'fail') + '|' + why);
@@ -320,24 +342,33 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       if (convId() !== id) return post(false, 'The chat changed.');
       if (reply && await window.__smsDeskReplyOpen(id, ...reply) !== 'ok')
         return post(false, 'Could not open Reply. Cancel the quote to send without it.');
-      const box = composeBox(), root = draftRoot(box);
-      const current = () => location.origin === 'https://messages.google.com' && convId() === id &&
-        box && box.isConnected && composeBox() === box && root && root.isConnected;
-      if (!current() || hasPhotoDraft(box) || normText(boxText(box))) return post(false, checkPage);
-      const file = new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], 'clipboard.png', {type:'image/png'});
-      const transfer = new DataTransfer();
-      transfer.items.add(file);
-      box.focus();
-      const input = [...root.querySelectorAll('input[type=file]')].find(i =>
-        !i.disabled && !i.capture && (!i.accept || /image\/(png|\*)|\.png/i.test(i.accept)));
-      if (input) {
-        input.files = transfer.files;
-        input.dispatchEvent(new Event('change', {bubbles:true}));
-      } else {
-        box.dispatchEvent(new ClipboardEvent('paste', {clipboardData:transfer, bubbles:true, cancelable:true}));
+      const current = () => location.origin === 'https://messages.google.com' && convId() === id && draftRoot(composeBox());
+      let box = composeBox(), root = current();
+      if (!root) return post(false, 'Google’s message box is unavailable. Open the chat in Google’s page.');
+      if (data !== null) {
+        if (hasPhotoDraft(box) || draftText(box)) return post(false, 'Google already has a draft. Check it in Google’s page.');
+        const file = new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], 'clipboard.png', {type:'image/png'});
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        box.focus();
+        const input = photoPicker(root);
+        if (input) {
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('input', {bubbles:true, composed:true}));
+          input.dispatchEvent(new Event('change', {bubbles:true}));
+        } else {
+          box.dispatchEvent(new ClipboardEvent('paste', {clipboardData:transfer, bubbles:true, composed:true, cancelable:true}));
+        }
       }
-      for (let n = 0; n < 60 && current() && !photoDraft(root); n++) await sleep(100);
-      if (!current() || !photoDraft(root)) return post(false, checkPage);
+      for (let n = 0; n < 80; n++) {
+        root = current();
+        if (!root || photoDraft(root)) break;
+        await sleep(100);
+      }
+      root = current();
+      if (!root || !photoDraft(root)) return post(false, 'Google did not show an attachment. Check Google’s page before retrying.');
+      box = composeBox();
+      if (draftText(box)) return post(false, checkPage);
       if (caption) {
         box.focus();
         document.execCommand('insertText', false, caption);
@@ -348,15 +379,17 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       }
       for (let n = 0; n < 100; n++) {
         await sleep(100);
-        if (!current() || !photoDraft(root)) return post(false, checkPage);
+        root = current();
+        if (!root || !photoDraft(root)) return post(false, checkPage);
+        box = composeBox();
         const button = root.querySelector('mws-message-send-button button, button[data-e2e-send-text-button]') ||
           findSendButtons(box).find(b => root.contains(b));
         if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
-            root.querySelector('[aria-busy="true"], [role=progressbar]') || normText(boxText(box)) !== normText(caption)) continue;
+            root.querySelector('[aria-busy="true"], [role=progressbar]') || draftText(box) !== normText(caption)) continue;
         button.click();
         for (let j = 0; j < 60 && current(); j++) {
           await sleep(100);
-          if (current() && !photoDraft(root) && !normText(boxText(box))) return post(true);
+          if (current() && !photoDraft(current()) && !draftText(composeBox())) return post(true);
         }
         return post(false, 'Send unconfirmed. Check the conversation before retrying.');
       }

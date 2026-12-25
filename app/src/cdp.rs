@@ -239,3 +239,69 @@ pub fn plumbing_check(core: &ICoreWebView2) {
         Err(e) => println!("devtools protocol: failed ({e})"),
     });
 }
+
+/// WebView2's real file selection works even if the site discards scripted
+/// change events. The temporary file is created only for a verified picker
+/// and lives through the page's asynchronous send confirmation.
+pub fn google_photo(
+    core: ICoreWebView2,
+    id: String,
+    caption: String,
+    image: std::sync::Arc<crate::photo::ClipboardImage>,
+    reply: Option<ReplyTo>,
+    token: u64,
+    fail: impl FnOnce(String) + 'static,
+) {
+    let target = helper("__smsDeskPhotoInput", &[json!(id)]);
+    let expression = match reply {
+        Some(r) => format!(
+            "(async()=>{{if(location.origin!=='https://messages.google.com'||await ({})!=='ok')return 'noreply';return {target}}})()",
+            helper("__smsDeskReplyOpen", &[json!(id), json!(r.key), json!(r.from_end), json!(r.snippet)])
+        ),
+        None => target,
+    };
+    let c = core.clone();
+    call(&core, "Emulation.setFocusEmulationEnabled", json!({"enabled":true}), move |_| {
+        let core = c.clone();
+        let params = json!({"expression":expression,"awaitPromise":true,"returnByValue":false});
+        call(&c, "Runtime.evaluate", params, move |response| {
+            let result = response.ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let Some(result) = result.filter(|v| v.get("exceptionDetails").is_none()) else {
+                return fail("Google’s message box could not be checked.".into());
+            };
+            let node = &result["result"];
+            if node["value"] == "noreply" {
+                return fail("Could not open Reply. Cancel the quote to send without it.".into());
+            }
+            let Some(object) = node["objectId"].as_str().filter(|_| node["subtype"] == "node") else {
+                // Some versions of Messages only provide a paste listener.
+                let script = image.google_script(&id, &caption, None, token);
+                return eval(&core, script, move |r| {
+                    if r.is_err() { fail("Google’s page could not accept the pasted image.".into()); }
+                });
+            };
+            let file = tempfile::Builder::new().prefix("grapevine-").suffix(".png").tempfile();
+            let Ok(mut file) = file else { return fail("Could not prepare the image for Google.".into()) };
+            use std::io::Write;
+            if file.write_all(&image.png).is_err() {
+                return fail("Could not prepare the image for Google.".into());
+            }
+            let path = file.into_temp_path();
+            let params = json!({"objectId":object, "files":[path.to_string_lossy()]});
+            let release = json!({"objectId":object});
+            let c = core.clone();
+            call(&core, "DOM.setFileInputFiles", params, move |r| {
+                call(&c, "Runtime.releaseObject", release, |_| {});
+                if r.is_err() {
+                    return fail("Google could not attach the PNG. Check the draft in Google’s page.".into());
+                }
+                // Never repeat the upload or send a caption by itself.
+                let js = helper("__smsDeskPhoto", &[json!(id), json!(caption), Value::Null, Value::Null, json!(token)]);
+                eval(&c, js, move |r| {
+                    drop(path);
+                    if r.is_err() { fail("Send unconfirmed. Check Google’s page before retrying.".into()); }
+                });
+            });
+        });
+    });
+}

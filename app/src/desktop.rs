@@ -1353,7 +1353,10 @@ impl DeskApp {
         let id = egui::Id::unique("chat-compose");
         let has_focus = ui.memory(|m| m.has_focus(id));
         let mut just_pasted = false;
-        if ready && has_focus && self.settings_tab.is_none() && self.editing.is_none() {
+        let opening_google = matches!(self.view, View::GoogleChat(_)) && self.focus_compose
+            && self.image_draft.is_none() && self.google_sending.is_none()
+            && ui.memory(|m| m.focused().is_none());
+        if (ready || opening_google) && (has_focus || opening_google) && self.settings_tab.is_none() && self.editing.is_none() {
             let image = ui.input_mut(|i| {
                 let pos = i.events.iter().rposition(|e| matches!(e, egui::Event::PasteImage(_)))?;
                 match i.events.remove(pos) {
@@ -1810,10 +1813,26 @@ impl DeskApp {
         if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
             if let Some(draft) = &self.image_draft {
                 if let Some(wv) = &self.webview {
-                    let reply = self.reply_to.as_ref().map(|r| (r.key.as_str(), r.from_end, r.text.as_str()));
-                    let script = draft.file.google_script(id, &text, reply, self.photo_token);
                     self.google_notice = None;
-                    let _ = wv.evaluate_script(&script);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let reply = self.reply_to.as_ref().map(|r| (r.key.as_str(), r.from_end, r.text.as_str()));
+                        wv.evaluate_script(&draft.file.google_script(id, &text, reply, self.photo_token));
+                    }
+                    #[cfg(windows)]
+                    {
+                        use wry::WebViewExtWindows;
+                        let reply = self.reply_to.as_ref().map(|r| cdp::ReplyTo {
+                            key: r.key.clone(), from_end: r.from_end, snippet: r.text.clone(),
+                        });
+                        let shared = self.shared.clone();
+                        let ctx = ui.ctx().clone();
+                        let token = self.photo_token;
+                        cdp::google_photo(wv.webview(), id.to_owned(), text, draft.file.clone(), reply, token, move |why| {
+                            shared.lock().unwrap().photo_result = Some((token, false, why));
+                            ctx.request_repaint();
+                        });
+                    }
                 }
             } else if let Some(wv) = &self.webview {
                 let reply = self.reply_to.take();
@@ -2419,7 +2438,12 @@ impl eframe::App for DeskApp {
             self.google_fallback = None;
         }
         if let Some((ok, why)) = sent {
-            if !ok {
+            if ok {
+                // Google may normalize the outgoing text or show only a media
+                // label. Do not lock out the next paste until the 30s timeout.
+                self.google_sending = None;
+                if matches!(self.view, View::GoogleChat(_)) { self.focus_compose = true; }
+            } else {
                 if let Some((text, _)) = self.google_sending.take() {
                     if self.compose.trim().is_empty() {
                         self.compose = text;
@@ -2552,6 +2576,11 @@ impl eframe::App for DeskApp {
                 #[cfg(target_os = "linux")]
                 wv.set_background(mode == 2);
                 let _ = wv.set_visible(mode != 0);
+                #[cfg(windows)]
+                if mode == 2 {
+                    // Showing the off-screen WebView2 child can reclaim keyboard focus.
+                    let _ = wv.focus_parent();
+                }
                 if mode == 1 && self.screenshot.is_none() {
                     let _ = wv.focus();
                 }

@@ -441,7 +441,12 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   };
   // Opens the page's own Reply for one message: 'ok', 'noreply', 'replymissing:<labels>' or
   // 'fail:<why>'.
-  window.__smsDeskReplyOpen = async (id, key, fromEnd, snippet) => {
+  window.__smsDeskEdit = async (id, key) => {
+    const result = await window.__smsDeskReplyOpen(id, key, 0, '', true);
+    if (result !== 'ok' && window.ipc)
+      window.ipc.postMessage('action|ok|edit|Edit is unavailable for this message');
+  };
+  window.__smsDeskReplyOpen = async (id, key, fromEnd, snippet, editing = false) => {
     const post = (ok, why) => ok ? 'ok' : (why === 'noreply' || why.startsWith('replymissing:') ? why : 'fail:' + clean(why));
     try {
       if (convId() !== id) return post(false, 'the chat is not open on the page');
@@ -449,6 +454,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const head = clean(snippet).slice(0, 40);
       const hasText = w => !head || clean(w.innerText).includes(head);
       let w = key ? all.find(x => msgKey(x) === key) : null;
+      // Editing must never fall back to another message or a normal send.
+      if (editing && (!w || all.filter(x => msgKey(x) === key).length !== 1)) return 'missing';
       if (!w) { const n = all[all.length - 1 - fromEnd]; if (n && hasText(n)) w = n; }
       if (!w && head) w = [...all].reverse().find(hasText);
       if (!w) return post(false, 'the message was not found on the page');
@@ -466,12 +473,13 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       };
       hover();
       await sleep(250);
-      const REPLY = /\breply\b/i;
+      const REPLY = editing ? /^edit( message)?$/i : /\breply\b/i;
       const label = b => clean(b.getAttribute('aria-label') || b.getAttribute('title') || b.getAttribute('data-tooltip') || itemText(b) || '');
       const box = w.getBoundingClientRect();
       // Buttons inside the message, or drawn beside it (on its row) by the page.
       const near = () => {
         const inside = [...w.querySelectorAll('button, [role="button"]')];
+        if (editing) return inside;
         const row = [...document.querySelectorAll('button, [role="button"]')].filter(b => {
           if (inside.includes(b) || b.closest('mws-message-compose, mws-conversations-list, nav')) return false;
           const r = b.getBoundingClientRect();
@@ -513,6 +521,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         const seen = [...new Set(near().map(b => label(b).slice(0, 30)).filter(Boolean))].slice(0, 8).join(', ');
         return post(false, 'replymissing:' + (seen || 'none'));
       }
+      if (editing && (convId() !== id || !w.isConnected || msgKey(w) !== key)) return 'missing';
       btn.click();
       await sleep(250);
       return 'ok';

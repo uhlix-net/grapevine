@@ -148,13 +148,39 @@ fn safe_key(k: &str) -> bool {
     k.len() < 120 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
 }
 
+pub fn has_edit(old: &GoogleConv, new: &GoogleConv) -> bool {
+    old.id == new.id && new.items.iter().any(|item| {
+        !item.key.is_empty() && !item.text.is_empty() && old.items.iter().any(|prev|
+            prev.key == item.key && prev.outgoing == item.outgoing && !prev.text.is_empty() && prev.text != item.text)
+    })
+}
+
+pub fn within_minute(first: u64, next: u64) -> bool {
+    next >= first && next - first <= 60_000
+}
+
+pub fn google_stamp(items: &[GoogleItem], i: usize) -> &str {
+    fn clock(label: &str) -> Option<u64> {
+        use chrono::Timelike;
+        let label = label.trim().replace(['\u{202f}', '\u{a0}'], " ");
+        ["%I:%M %p", "%I:%M%p", "%H:%M", "%H:%M:%S", "%I:%M:%S %p"]
+            .iter().find_map(|fmt| NaiveTime::parse_from_str(&label, fmt).ok())
+            .map(|t| u64::from(t.num_seconds_from_midnight()) * 1000)
+    }
+    let item = &items[i];
+    if let Some(next) = items.get(i+1).filter(|n| !n.divider) {
+        if clock(&item.time).zip(clock(&next.time)).is_some_and(|(a,b)| within_minute(a,b)) {
+            return "";
+        }
+    }
+    &item.time
+}
+
 pub fn merge(google: &[GoogleChat], signal: &[signal::Chat], now: DateTime<Local>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(google.len() + signal.len());
-    // Google's own order is right; a time that can't be read takes the one above it.
-    let mut above = now.timestamp_millis();
     for g in google {
-        let t = parse_google_time(&g.time, now).map(|t| t.min(above)).unwrap_or(above);
-        above = t;
+        // Pinned conversations can precede more recent activity.
+        let t = parse_google_time(&g.time, now).unwrap_or(i64::MIN);
         rows.push(Row {
             source: Source::Messages,
             key: g.id.clone(),
@@ -208,7 +234,7 @@ fn at(date: NaiveDate, time: NaiveTime) -> Option<i64> {
 
 /// Turns Google's time text into an approximate moment (milliseconds since 1970).
 pub fn parse_google_time(text: &str, now: DateTime<Local>) -> Option<i64> {
-    let s = text.trim().trim_start_matches('·').trim().to_ascii_lowercase();
+    let s = text.trim().trim_start_matches('·').trim().replace(['\u{202f}', '\u{a0}'], " ").to_ascii_lowercase();
     if s.is_empty() {
         return None;
     }
@@ -233,7 +259,7 @@ pub fn parse_google_time(text: &str, now: DateTime<Local>) -> Option<i64> {
     for fmt in ["%I:%M %p", "%I:%M%p", "%H:%M"] {
         if let Ok(t) = NaiveTime::parse_from_str(&s, fmt) {
             let mut d = now.date_naive();
-            if t > now.time() + Duration::minutes(5) {
+            if t.signed_duration_since(now.time()) > Duration::minutes(5) {
                 d = d.pred_opt()?;
             }
             return at(d, t);
@@ -308,7 +334,7 @@ mod tests {
             time_ms: (n - Duration::hours(3)).timestamp_millis() as u64,
             ..Default::default()
         }];
-        let rows = merge(&g, &s, n);
+        let rows = merge(&[g[1].clone(), g[0].clone()], &s, n);
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Ann", "Cat", "Bob"]);
         assert_eq!(rows[0].unread, 1);
@@ -327,6 +353,36 @@ mod tests {
         assert_eq!(count(ChatFilter::Service(Source::Signal), "trail"), 1);
         assert_eq!(count(ChatFilter::Service(Source::Messages), "ann"), 1);
         assert_eq!(count(ChatFilter::Service(Source::Messages), "bob"), 0);
+    }
+
+    #[test]
+    fn timestamps_end_each_run() {
+        assert!(within_minute(1, 60001));
+        assert!(!within_minute(1, 60002));
+        assert!(!within_minute(2, 1));
+        let mut items: Vec<_> = ["9:59 AM","10:00 AM","10:00 AM","10:02 AM","unknown"]
+            .iter().map(|t| GoogleItem { time: t.to_string(), ..Default::default() }).collect();
+        items[1].outgoing = true;
+        assert_eq!((0..5).map(|i| google_stamp(&items,i)).collect::<Vec<_>>(), ["","","10:00 AM","10:02 AM","unknown"]);
+        items[1].divider = true;
+        assert_eq!(google_stamp(&items,0), "9:59 AM");
+    }
+
+    #[test]
+    fn edit_requires_a_changed_message_in_the_same_chat() {
+        let mut conv = GoogleConv { id: "chat".into(), found: true, items: vec![
+            GoogleItem { key: "msg".into(), outgoing: true, text: "before".into(), ..Default::default() }
+        ] };
+        let old = conv.clone();
+        conv.items[0].time = "now".into();
+        assert!(!has_edit(&old, &conv));
+        conv.items[0].text = "after".into();
+        assert!(has_edit(&old, &conv));
+        conv.items[0].key = "new".into();
+        assert!(!has_edit(&old, &conv));
+        conv.items[0].key = "msg".into();
+        conv.id = "other".into();
+        assert!(!has_edit(&old, &conv));
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct Chat {
 
 #[derive(Clone, Debug, Default)]
 pub struct Message {
+    pub editable: bool,
+    pub edited: bool,
     pub time_ms: u64,
     pub outgoing: bool,
     /// Who wrote it (groups only; empty otherwise).
@@ -135,6 +137,7 @@ pub enum Command {
     Open(Option<String>),
     /// Send a text, optionally as a reply quoting another message, with its link's preview.
     Send { key: String, text: String, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
+    Edit { key: String, target_ms: u64, text: String },
     /// React to a message with an emoji (`remove` takes this account's reaction back).
     React { key: String, author: String, target_ms: u64, emoji: String, remove: bool },
     /// Delete this chat's messages from this computer.
@@ -464,10 +467,11 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                             if saved.seen.insert(key.clone()) {
                                 saved.save_seen();
                             }
-                            if !outgoing {
+                            let edited = edit_of(&content).is_some();
+                            if !outgoing || edited {
                                 let muted = saved.muted.contains(&key);
                                 let mut changed = false;
-                                if open.as_deref() != Some(key.as_str()) {
+                                if edited || open.as_deref() != Some(key.as_str()) {
                                     *saved.unread.entry(key.clone()).or_default() += 1;
                                     changed = true;
                                 }
@@ -478,7 +482,7 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                                 if changed {
                                     saved.save();
                                 }
-                                if !muted {
+                                if !muted && !outgoing {
                                     ui.update(|s| s.incoming += 1);
                                 }
                             }
@@ -580,6 +584,20 @@ async fn handle(
                 load_messages(manager, &key, me, names, ui).await;
             }
             dirty.set(true);
+        }
+        Command::Edit { key, target_ms, text } => {
+            match send_edit(sender, &key, target_ms, text, me).await {
+                Ok(()) => {
+                    let n = saved.unread.entry(key.clone()).or_default();
+                    *n = (*n).max(1);
+                    saved.save();
+                    if open.as_deref() == Some(key.as_str()) {
+                        load_messages(manager, &key, me, names, ui).await;
+                    }
+                    dirty.set(true);
+                }
+                Err(e) => ui.notice(format!("Couldn't edit message — {e}")),
+            }
         }
         Command::React { key, author, target_ms, emoji, remove } => {
             let ts = now_ms();
@@ -759,7 +777,7 @@ async fn refresh_chats(manager: &Mgr, saved: &Saved, names: &Rc<RefCell<Names>>,
     for thread in threads {
         let params = MessagesQueryParams::from(..).limit(30);
         let Ok(messages) = store.messages(&thread, params).await else { continue };
-        let last = messages.flatten().find_map(|c| text_of(&c, &me).map(|(t, out)| (t, out, c.timestamp())));
+        let last = messages.flatten().find_map(|c| text_of(&c, &me).map(|(t, out)| (t, out, activity_ms(&c))));
         let Some((text, outgoing, time_ms)) = last else { continue };
         let key = key_of(&thread);
         let (name, group) = match &thread {
@@ -808,10 +826,23 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             }
         }
     }
+    // SQLite stores revisions as separate events. Keep the original position and identity.
+    let mut revisions = HashMap::new();
+    for c in &contents {
+        if let Some(target) = edit_of(c).and_then(|edit| edit.target_sent_timestamp) {
+            revisions.entry((c.metadata.sender.raw_uuid(), target)).or_insert(c);
+        }
+    }
     let mut out = Vec::with_capacity(contents.len());
     let mut names = names.borrow_mut();
     for c in contents.iter().rev() {
-        let Some((text, outgoing)) = text_of(c, me) else { continue };
+        if edit_of(c).is_some() { continue; }
+        let Some((mut text, outgoing)) = text_of(c, me) else { continue };
+        let revision = revisions.get(&(c.metadata.sender.raw_uuid(), c.timestamp())).copied();
+        if let Some(body) = revision.and_then(edit_of).and_then(|e| e.data_message.as_ref()).and_then(data_text) {
+            text = body;
+        }
+        let editable = outgoing && original_data(c).is_some_and(editable_text);
         let sender = if group && !outgoing { names.person(manager, &c.metadata.sender).await } else { String::new() };
         let time_ms = c.timestamp();
         let mut reactions: Vec<(String, u32)> = Vec::new();
@@ -847,8 +878,8 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             }
             None => None,
         };
-        let link = link_of(c);
-        out.push(Message { time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
+        let link = link_of(revision.unwrap_or(c));
+        out.push(Message { editable, edited: revision.is_some(), time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
     }
     let key = key.to_owned();
     ui.update(|s| {
@@ -935,6 +966,59 @@ fn link_of(c: &Content) -> Option<LinkInfo> {
 }
 
 /// Sends a message (text or reaction) to a person or a group.
+fn edit_of(c: &Content) -> Option<&EditMessage> {
+    match &c.body {
+        ContentBody::EditMessage(edit) => Some(edit),
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(sent)), ..
+        }) => sent.edit_message.as_ref(),
+        _ => None,
+    }
+}
+
+fn original_data(c: &Content) -> Option<&DataMessage> {
+    match &c.body {
+        ContentBody::DataMessage(dm) => Some(dm),
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(sent)), ..
+        }) => sent.message.as_ref(),
+        _ => None,
+    }
+}
+
+fn activity_ms(c: &Content) -> u64 {
+    edit_of(c).and_then(|e| e.data_message.as_ref()?.timestamp).unwrap_or_else(|| c.timestamp())
+}
+
+fn editable_text(dm: &DataMessage) -> bool {
+    dm.body.as_ref().is_some_and(|b| !b.trim().is_empty()) && dm.attachments.is_empty()
+        && dm.sticker.is_none() && dm.reaction.is_none() && !dm.is_view_once.unwrap_or(false)
+}
+
+async fn send_edit(manager: &mut Mgr, key: &str, target: u64, text: String, me: &uuid_type::Uuid) -> Result<(), String> {
+    let thread = thread_from_key(key).ok_or("Unknown conversation")?;
+    let original = manager.store().message(&thread, target).await.map_err(|e| e.to_string())?
+        .ok_or("Original message unavailable")?;
+    let dm = original_data(&original).filter(|dm| editable_text(dm)).ok_or("Only text messages can be edited")?;
+    if original.metadata.sender.raw_uuid() != *me || original.timestamp() != target || text.trim().is_empty() {
+        return Err("Choose one of your own sent messages".into());
+    }
+    let ts = now_ms();
+    let mut data = DataMessage {
+        body: Some(text), timestamp: Some(ts), quote: dm.quote.clone(),
+        expire_timer: dm.expire_timer, expire_timer_version: dm.expire_timer_version, ..Default::default()
+    };
+    if let Thread::Group(k) = &thread {
+        let revision = manager.store().group(*k).await.map_err(|e| e.to_string())?.ok_or("Group unavailable")?.revision;
+        data.group_v2 = Some(GroupContextV2 { master_key: Some(k.to_vec()), revision: Some(revision), ..Default::default() });
+    }
+    let edit = ContentBody::EditMessage(EditMessage { target_sent_timestamp: Some(target), data_message: Some(data) });
+    match thread {
+        Thread::Contact(id) => manager.send_message(id, edit, ts).await,
+        Thread::Group(k) => manager.send_message_to_group(&k, edit, ts).await,
+    }.map(|_| ()).map_err(|e| e.to_string())
+}
+
 async fn send_data(manager: &mut Mgr, key: &str, mut msg: DataMessage, ts: u64) -> Result<(), String> {
     match thread_from_key(key) {
         Some(Thread::Contact(id)) => manager.send_message(id, msg, ts).await.map(|_| ()).map_err(|e| e.to_string()),
@@ -952,11 +1036,11 @@ async fn send_data(manager: &mut Mgr, key: &str, mut msg: DataMessage, ts: u64) 
 /// aren't chat messages (receipts, typing, calls, reactions...).
 fn text_of(c: &Content, me: &uuid_type::Uuid) -> Option<(String, bool)> {
     let mine = c.metadata.sender.raw_uuid() == *me;
+    if let Some(edit) = edit_of(c) {
+        return data_text(edit.data_message.as_ref()?).map(|t| (format!("{t} (edited)"), mine));
+    }
     match &c.body {
         ContentBody::DataMessage(dm) => data_text(dm).map(|t| (t, mine)),
-        ContentBody::EditMessage(EditMessage { data_message: Some(dm), .. }) => {
-            data_text(dm).map(|t| (format!("{t} (edited)"), mine))
-        }
         ContentBody::SynchronizeMessage(SyncMessage {
             content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })),
             ..
@@ -1121,6 +1205,19 @@ mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_text_is_editable() {
+        let mut msg = DataMessage::default();
+        assert!(!editable_text(&msg));
+        msg.body = Some("sent".into());
+        assert!(editable_text(&msg));
+        msg.attachments.push(Default::default());
+        assert!(!editable_text(&msg));
+        msg.attachments.clear();
+        msg.reaction = Some(Default::default());
+        assert!(!editable_text(&msg));
+    }
 
     #[test]
     fn group_keys_round_trip() {

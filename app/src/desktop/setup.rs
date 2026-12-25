@@ -34,7 +34,7 @@ fn startup_stage(google: Option<bool>, signal: &Link, elapsed: Duration) -> Opti
 impl DeskApp {
     // None means still loading. An enabled service or a saved preference alone
     // does not establish that this computer has ever been paired.
-    fn google_pairing(&self) -> Option<bool> {
+    pub(super) fn google_pairing(&self) -> Option<bool> {
         if !self.is_on(Source::Messages) || self.webview_error.is_some() {
             return Some(false);
         }
@@ -125,15 +125,20 @@ impl DeskApp {
                 });
             });
         if let Some(source) = choice {
-            let was_on = self.is_on(source);
-            self.set_protocol(source, true);
-            self.setup = Some(Setup::Pairing { source, was_on });
-            match source {
-                Source::Messages => self.show_web(),
-                Source::Signal => self.view = View::SignalSetup,
-            }
+            self.start_pairing(source);
         } else if done || modal.should_close() {
             self.setup = (stage == Setup::Choose).then_some(Setup::Later);
+        }
+    }
+
+    /// Turns the service on and walks the person through connecting it.
+    pub(super) fn start_pairing(&mut self, source: Source) {
+        let was_on = self.is_on(source);
+        self.set_protocol(source, true);
+        self.setup = Some(Setup::Pairing { source, was_on });
+        match source {
+            Source::Messages => self.show_web(),
+            Source::Signal => self.view = View::SignalSetup,
         }
     }
 

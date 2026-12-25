@@ -1944,6 +1944,7 @@ impl DeskApp {
         let mut close = false;
         let mut changes: Vec<(Source, bool)> = Vec::new();
         let mut reset: Option<Source> = None;
+        let mut pair: Option<Source> = None;
         let modal = egui::Modal::new(egui::Id::unique("options-dialog"))
             .frame(
                 egui::Frame::new()
@@ -2078,6 +2079,21 @@ impl DeskApp {
                                                 });
                                             });
                                     } else {
+                                        ui.horizontal(|ui| {
+                                        let connected = match p.source {
+                                            Source::Messages => self.google_pairing() == Some(true),
+                                            Source::Signal => self.signal.lock().link == Link::Ready,
+                                        };
+                                        let set_up = egui::Button::new(egui::RichText::new("Set up…").size(12.5))
+                                            .corner_radius(14)
+                                            .min_size(egui::vec2(0.0, 26.0));
+                                        if ui.add_enabled(!connected, set_up)
+                                            .on_hover_text("Show the steps to connect this service")
+                                            .on_disabled_hover_text("Already connected")
+                                            .clicked()
+                                        {
+                                            pair = Some(p.source);
+                                        }
                                         let b = egui::Button::new(egui::RichText::new("Start over…").size(12.5).color(if on {
                                             RED
                                         } else {
@@ -2093,6 +2109,7 @@ impl DeskApp {
                                         if ui.add_enabled(on, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                                             self.confirm_reset = Some(p.source);
                                         }
+                                        });
                                     }
                                 });
                             ui.add_space(10.0);
@@ -2126,6 +2143,14 @@ impl DeskApp {
             self.settings_tab = None;
             if self.screenshot.is_none() {
                 self.reset_protocol(source);
+            }
+            return;
+        }
+        if let Some(source) = pair {
+            self.confirm_reset = None;
+            self.settings_tab = None;
+            if self.screenshot.is_none() {
+                self.start_pairing(source);
             }
             return;
         }
@@ -3839,7 +3864,7 @@ fn about_panel(ui: &mut egui::Ui, pal: &Palette, height: f32) {
         draw_logo(ui, 68.0);
         ui.add_space(8.0);
         ui.label(egui::RichText::new(APP_NAME).family(bold()).size(26.0).color(ui.visuals().strong_text_color()));
-        ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(14.0).color(pal.accent));
+        ui.label(egui::RichText::new(format!("Version {} (build {})", env!("CARGO_PKG_VERSION"), include_str!("build_number").trim())).size(14.0).color(pal.accent));
         ui.add_space(12.0);
         let description = egui::RichText::new(
             "Read, search, and reply to Google Messages and Signal chats in one desktop window."

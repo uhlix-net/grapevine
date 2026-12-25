@@ -197,6 +197,21 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     }
     return result;
   };
+  // The picture behind a thumbnail the app was sent, at the size the page has it.
+  window.__smsDeskFullPhoto = (key, token) => {
+    const list = msgList();
+    const img = list && [...list.querySelectorAll('img')].find(i => thumbs.get(i)?.data === key);
+    if (!img || !img.complete) return;
+    try {
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, 4096 / Math.max(img.naturalWidth, img.naturalHeight));
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
+      if (data && data.length <= 8388608) window.ipc.postMessage('full|' + token + '|' + data);
+    } catch (_) {}
+  };
   const mediaOf = (w, quote) => {
     if ([...w.querySelectorAll('mws-image-message-part, mws-image-part, img[src^="blob:"], img[src*="googleusercontent"]')]
         .some(e => !(quote && quote.contains(e)) && !e.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part'))) return 'Photo';
@@ -780,6 +795,8 @@ pub struct Args {
     /// `--sample-google` (with `--sample-chats`): open a made-up Google Messages chat in the
     /// app's own chat screen.
     pub sample_google: bool,
+    /// `--show-photo` (with `--sample-chats`): open the sample picture large.
+    pub show_photo: bool,
     /// Open a Settings tab at startup for screenshot checks.
     pub settings_tab: Option<SettingsTab>,
 }
@@ -910,6 +927,7 @@ fn main() {
         signal_link_check: args.iter().any(|a| a == "--signal-link-check"),
         theme: arg_after(&args, "--theme"),
         sample_google: args.iter().any(|a| a == "--sample-google"),
+        show_photo: args.iter().any(|a| a == "--show-photo"),
         settings_tab: if args.iter().any(|a| a == "--show-about") {
             Some(SettingsTab::About)
         } else if args.iter().any(|a| a == "--show-options") {

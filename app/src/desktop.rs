@@ -91,6 +91,8 @@ struct Shared {
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
     photo_result: Option<(u64, bool, String)>,
+    /// A full-size picture the page sent back: (viewer token, base64).
+    full_photo: Option<(u64, String)>,
     /// Real typing couldn't be used for the last text: send it the old way (`true` when the
     /// page's Reply is already open for it).
     send_fallback: Option<bool>,
@@ -229,6 +231,9 @@ struct DeskApp {
     google_replying: bool,
     /// Link previews fetched in this run.
     previews: Previews,
+    /// The picture open large, if any.
+    viewer: Option<crate::photo::Viewer>,
+    viewer_token: u64,
     /// The link in the message box and since when it's been there (its preview is fetched once
     /// it's been left alone a moment, so half-typed links aren't).
     compose_link: Option<(String, Instant)>,
@@ -244,7 +249,7 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, settings_tab, show_setup } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_photo, settings_tab, show_setup } =
             args;
         let sample_google = sample_google && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
@@ -302,6 +307,11 @@ impl DeskApp {
         let mut compose = String::new();
         if sample_chats {
             view = fill_samples(ctx, &shared, &signal, sample_google, &previews);
+            if show_photo {
+                let photo = crate::photo::Photo::new(b"sample-large");
+                photo.show(ctx, sample_picture([145, 195, 235], [250, 197, 135], [60, 105, 78]));
+                ctx.data_mut(|d| d.insert_temp(open_photo_id(), photo));
+            }
             if sample_google {
                 // The sample Google chat shows a link being written, with its preview.
                 compose = format!("Here's the parking info: {SAMPLE_LINK_2}");
@@ -372,6 +382,8 @@ impl DeskApp {
             }),
             google_replying: false,
             previews,
+            viewer: None,
+            viewer_token: 0,
             compose_link: None,
             link_dismissed: None,
             ctx: ctx.clone(),
@@ -431,6 +443,13 @@ impl DeskApp {
                     let ok = fields.next() == Some("ok");
                     let why = fields.next().unwrap_or_default().chars().take(200).collect();
                     s_ipc.lock().unwrap().photo_result = Some((token, ok, why));
+                    c_ipc.request_repaint();
+                }
+            } else if let Some(rest) = body.strip_prefix("full|") {
+                if let Some((token, data)) = rest.split_once('|') {
+                    if let (Ok(token), true, Ok(mut s)) = (token.parse(), data.len() <= 8 << 20, s_ipc.lock()) {
+                        s.full_photo = Some((token, data.to_owned()));
+                    }
                     c_ipc.request_repaint();
                 }
             } else if let Some(rest) = body.strip_prefix("send|") {
@@ -1389,7 +1408,7 @@ impl DeskApp {
             // The message being replied to, above the box; × or Escape cancels the reply.
             if let Some(r) = self.reply_to.clone() {
                 let cancel_key =
-                    self.settings_tab.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    self.settings_tab.is_none() && self.viewer.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 let mut cancel = cancel_key;
                 let v = ui.visuals().clone();
                 let resp = egui::Frame::new()
@@ -1925,6 +1944,7 @@ impl DeskApp {
         let mut close = false;
         let mut changes: Vec<(Source, bool)> = Vec::new();
         let mut reset: Option<Source> = None;
+        let mut pair: Option<Source> = None;
         let modal = egui::Modal::new(egui::Id::unique("options-dialog"))
             .frame(
                 egui::Frame::new()
@@ -2059,6 +2079,21 @@ impl DeskApp {
                                                 });
                                             });
                                     } else {
+                                        ui.horizontal(|ui| {
+                                        let connected = match p.source {
+                                            Source::Messages => self.google_pairing() == Some(true),
+                                            Source::Signal => self.signal.lock().link == Link::Ready,
+                                        };
+                                        let set_up = egui::Button::new(egui::RichText::new("Set up…").size(12.5))
+                                            .corner_radius(14)
+                                            .min_size(egui::vec2(0.0, 26.0));
+                                        if ui.add_enabled(!connected, set_up)
+                                            .on_hover_text("Show the steps to connect this service")
+                                            .on_disabled_hover_text("Already connected")
+                                            .clicked()
+                                        {
+                                            pair = Some(p.source);
+                                        }
                                         let b = egui::Button::new(egui::RichText::new("Start over…").size(12.5).color(if on {
                                             RED
                                         } else {
@@ -2074,6 +2109,7 @@ impl DeskApp {
                                         if ui.add_enabled(on, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                                             self.confirm_reset = Some(p.source);
                                         }
+                                        });
                                     }
                                 });
                             ui.add_space(10.0);
@@ -2107,6 +2143,14 @@ impl DeskApp {
             self.settings_tab = None;
             if self.screenshot.is_none() {
                 self.reset_protocol(source);
+            }
+            return;
+        }
+        if let Some(source) = pair {
+            self.confirm_reset = None;
+            self.settings_tab = None;
+            if self.screenshot.is_none() {
+                self.start_pairing(source);
             }
             return;
         }
@@ -2279,6 +2323,37 @@ impl DeskApp {
                 let _ = wv.evaluate_script(&format!("window.__smsDeskHideList&&window.__smsDeskHideList({hide})"));
                 self.hide_sent = Some((hide, loads));
             }
+        }
+    }
+
+    /// Opens the picture clicked in a chat and keeps it up until closed.
+    fn photo_viewer(&mut self, ctx: &egui::Context) {
+        if let Some(photo) = ctx.data_mut(|d| {
+            let photo = d.get_temp::<crate::photo::Photo>(open_photo_id());
+            d.remove::<crate::photo::Photo>(open_photo_id());
+            photo
+        }) {
+            self.viewer_token += 1;
+            // Keys mustn't reach the message box while the picture covers it.
+            ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+            // Google's pictures arrive as thumbnails: ask the page for the larger one.
+            if matches!(self.view, View::GoogleChat(_)) {
+                if let (Some(wv), Ok(key)) = (&self.webview, std::str::from_utf8(&photo.key)) {
+                    let args = serde_json::json!([key, self.viewer_token]);
+                    let _ = wv.evaluate_script(&format!("window.__smsDeskFullPhoto&&window.__smsDeskFullPhoto(...{args})"));
+                }
+            }
+            self.viewer = Some(crate::photo::Viewer::open(ctx, photo, self.viewer_token));
+        }
+        let full = self.shared.lock().unwrap().full_photo.take();
+        let Some(viewer) = &self.viewer else { return };
+        if let Some((_, data)) = full.filter(|f| f.0 == viewer.token) {
+            use base64::Engine;
+            viewer.load(ctx, move || base64::engine::general_purpose::STANDARD.decode(data).ok());
+        }
+        if !viewer.show(ctx) {
+            self.viewer = None;
+            self.focus_compose = true;
         }
     }
 
@@ -2659,6 +2734,7 @@ impl eframe::App for DeskApp {
                 self.editing = Some((key, target_ms, original, text));
             }
         }
+        self.photo_viewer(&ctx);
         self.sync_page_list();
         let dark = self.palette(&ctx).dark;
         let state = (dark, ctx.input(|i| i.focused), ctx.system_theme());
@@ -3215,6 +3291,11 @@ fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) 
     inner.inner
 }
 
+/// Where a bubble leaves the picture that was clicked.
+fn open_photo_id() -> egui::Id {
+    egui::Id::unique("open-photo")
+}
+
 fn photo_layout(m: &signal::Message) -> Vec<egui::TextureId> {
     m.photos.iter().filter_map(|p| p.texture().map(|t| t.id())).collect()
 }
@@ -3247,7 +3328,7 @@ fn bubble(
     let text_size = if jumbo { 32.0 } else { 14.5 };
     // Size the bubble to its text (up to max_w), so short messages get short bubbles.
     let p = ui.painter();
-    let pictures: Vec<_> = m.photos.iter().filter_map(|p| p.texture()).collect();
+    let pictures: Vec<_> = m.photos.iter().filter_map(|p| p.texture().map(|t| (p, t))).collect();
     let hide_label = m.attachment_only && !pictures.is_empty() && pictures.len() == m.photos.len();
     let natural = [
         if pictures.is_empty() { 0.0 } else { 288.0 },
@@ -3359,10 +3440,13 @@ fn bubble(
                         ui.painter().rect_filled(Rect::from_min_size(q.min, egui::vec2(3.0, q.height())), left, bar);
                         ui.add_space(3.0);
                     }
-                    for texture in pictures {
+                    for (photo, texture) in pictures {
                         let size = texture.resolution_vec2();
                         let scale = (content_w / size.x).min(300.0 / size.y).min(1.0);
-                        ui.add(egui::Image::new((texture.id(), size * scale)).corner_radius(8));
+                        let image = egui::Image::new((texture.id(), size * scale)).corner_radius(8).sense(egui::Sense::click());
+                        if ui.add(image).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ui.data_mut(|d| d.insert_temp(open_photo_id(), photo.clone()));
+                        }
                     }
                     if !hide_label && !m.text.is_empty() {
                         ui.add(egui::Label::new(egui::RichText::new(&m.text).size(text_size).color(color)).wrap());
@@ -3780,7 +3864,7 @@ fn about_panel(ui: &mut egui::Ui, pal: &Palette, height: f32) {
         draw_logo(ui, 68.0);
         ui.add_space(8.0);
         ui.label(egui::RichText::new(APP_NAME).family(bold()).size(26.0).color(ui.visuals().strong_text_color()));
-        ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(14.0).color(pal.accent));
+        ui.label(egui::RichText::new(format!("Version {} (build {})", env!("CARGO_PKG_VERSION"), include_str!("build_number").trim())).size(14.0).color(pal.accent));
         ui.add_space(12.0);
         let description = egui::RichText::new(
             "Read, search, and reply to Google Messages and Signal chats in one desktop window."

@@ -7,6 +7,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 pub struct Photo {
     pub key: Arc<[u8]>,
     texture: Arc<OnceLock<egui::TextureHandle>>,
+    /// The downloaded file, when the app has it, for the full-size view.
+    original: Arc<OnceLock<Arc<[u8]>>>,
 }
 
 impl std::fmt::Debug for Photo {
@@ -21,10 +23,16 @@ impl PartialEq for Photo {
 
 impl Photo {
     pub fn new(key: &[u8]) -> Self {
-        Self { key: key.into(), texture: Arc::default() }
+        Self { key: key.into(), texture: Arc::default(), original: Arc::default() }
     }
 
     pub fn texture(&self) -> Option<&egui::TextureHandle> { self.texture.get() }
+
+    pub fn original(&self) -> Option<Arc<[u8]>> { self.original.get().cloned() }
+
+    pub fn keep(&self, bytes: Vec<u8>) {
+        self.original.get_or_init(|| bytes.into());
+    }
 
     pub fn active(&self) -> bool { Arc::strong_count(&self.texture) > 1 }
 
@@ -34,7 +42,17 @@ impl Photo {
     }
 }
 
+/// A chat thumbnail.
 pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
+    decode_within(bytes, 480, true)
+}
+
+/// The whole picture, shrunk only when a side is longer than `max` (the largest texture).
+pub fn decode_full(bytes: &[u8], max: u32) -> Option<egui::ColorImage> {
+    decode_within(bytes, max, false)
+}
+
+fn decode_within(bytes: &[u8], max: u32, thumbnail: bool) -> Option<egui::ColorImage> {
     use image::ImageDecoder;
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -45,11 +63,60 @@ pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut decoder = reader.into_decoder().ok()?;
     if decoder.total_bytes() > 96 << 20 { return None; }
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = image::DynamicImage::from_decoder(decoder).ok()?.thumbnail(480, 480);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if thumbnail || img.width() > max || img.height() > max {
+        img = img.thumbnail(max, max);
+    }
     img.apply_orientation(orientation);
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize], img.to_rgba8().as_raw(),
     ))
+}
+
+/// A picture shown large over the window: the thumbnail until the full one is ready.
+pub struct Viewer {
+    photo: Photo,
+    full: Arc<OnceLock<egui::TextureHandle>>,
+    /// Matches the page's answer to this viewer.
+    pub token: u64,
+}
+
+impl Viewer {
+    pub fn open(ctx: &egui::Context, photo: Photo, token: u64) -> Self {
+        let viewer = Self { photo, full: Arc::default(), token };
+        if let Some(bytes) = viewer.photo.original() {
+            viewer.load(ctx, move || Some(bytes.to_vec()));
+        }
+        viewer
+    }
+
+    pub fn load(&self, ctx: &egui::Context, bytes: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
+        let (ctx, full) = (ctx.clone(), self.full.clone());
+        std::thread::spawn(move || {
+            let max = ctx.input(|i| i.max_texture_side).min(4096) as u32;
+            if let Some(img) = bytes().and_then(|b| decode_full(&b, max)) {
+                full.get_or_init(|| ctx.load_texture("full-photo", img, egui::TextureOptions::LINEAR));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Draws it; false once closed (a click or Escape).
+    pub fn show(&self, ctx: &egui::Context) -> bool {
+        let Some(texture) = self.full.get().or_else(|| self.photo.texture()) else { return false };
+        let mut clicked = false;
+        let modal = egui::Modal::new(egui::Id::unique("photo-viewer"))
+            .backdrop_color(egui::Color32::from_black_alpha(220))
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let room = ctx.content_rect().size() * 0.94;
+                let size = texture.resolution_vec2();
+                let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
+                let image = egui::Image::new((texture.id(), size * scale)).sense(egui::Sense::click());
+                clicked = ui.add(image).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            });
+        !clicked && !modal.should_close()
+    }
 }
 
 // Reuse existing textures on every new conversation report.
@@ -78,6 +145,14 @@ pub fn google(ctx: &egui::Context, conv: &mut crate::combined::GoogleConv, old: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_view_keeps_size_and_only_shrinks_oversized() {
+        let file = ClipboardImage::encode(&egui::ColorImage::new([1000, 600], vec![egui::Color32::RED; 600_000])).unwrap();
+        assert_eq!(decode_full(&file.png, 4096).unwrap().resolution(), [1000, 600]);
+        assert_eq!(decode_full(&file.png, 500).unwrap().resolution(), [500, 300]);
+        assert_eq!(decode(&file.png).unwrap().resolution(), [480, 288]);
+    }
 
     #[test]
     fn google_photos_keep_caption_and_message_key() {

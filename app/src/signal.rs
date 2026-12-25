@@ -78,6 +78,8 @@ pub struct Chat {
 
 #[derive(Clone, Debug, Default)]
 pub struct Message {
+    pub photos: Vec<crate::photo::Photo>,
+    pub attachment_only: bool,
     pub editable: bool,
     pub edited: bool,
     pub time_ms: u64,
@@ -833,9 +835,15 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             revisions.entry((c.metadata.sender.raw_uuid(), target)).or_insert(c);
         }
     }
+    let mut pending = Vec::new();
+    let mut remaining = 32;
+    let previous: Vec<_> = {
+        let s = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.messages.iter().flat_map(|m| m.photos.iter().cloned()).collect()
+    };
     let mut out = Vec::with_capacity(contents.len());
     let mut names = names.borrow_mut();
-    for c in contents.iter().rev() {
+    for c in &contents {
         if edit_of(c).is_some() { continue; }
         let Some((mut text, outgoing)) = text_of(c, me) else { continue };
         let revision = revisions.get(&(c.metadata.sender.raw_uuid(), c.timestamp())).copied();
@@ -879,13 +887,53 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             None => None,
         };
         let link = link_of(revision.unwrap_or(c));
-        out.push(Message { editable, edited: revision.is_some(), time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
+        let mut photos = Vec::new();
+        let mut attachment_only = false;
+        if let Some(dm) = original_data(c).filter(|dm| !dm.is_view_once.unwrap_or(false)) {
+            // Contents are newest first. Reserve the budget for recent photos.
+            for a in dm.attachments.iter().filter(|a| is_photo(a)).take(remaining) {
+                let digest = a.digest.as_deref().unwrap_or_default();
+                let photo = previous.iter().find(|p| p.key.as_ref() == digest).cloned().unwrap_or_else(|| {
+                    let photo = crate::photo::Photo::new(digest);
+                    pending.push((photo.clone(), a.clone()));
+                    photo
+                });
+                photos.push(photo);
+            }
+            remaining -= photos.len();
+            attachment_only = !photos.is_empty() && photos.len() == dm.attachments.len()
+                && dm.body.as_deref().unwrap_or_default().trim().is_empty();
+        }
+        out.push(Message { photos, attachment_only, editable, edited: revision.is_some(), time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
     }
     let key = key.to_owned();
     ui.update(|s| {
         s.open = Some(key);
+        out.reverse();
         s.messages = out;
     });
+    if !pending.is_empty() {
+        let manager = manager.clone();
+        let ctx = ui.ctx.clone();
+        tokio::task::spawn_local(async move {
+            for (photo, pointer) in pending {
+                if !photo.active() { continue; }
+                let download = manager.get_attachment(&pointer);
+                let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(25), download).await else { continue };
+                if !photo.active() || bytes.len() > 16 << 20 { continue; }
+                if let Ok(Some(img)) = tokio::task::spawn_blocking(move || crate::photo::decode(&bytes)).await {
+                    photo.show(&ctx, img);
+                }
+            }
+        });
+    }
+}
+
+fn is_photo(a: &presage::libsignal_service::proto::AttachmentPointer) -> bool {
+    matches!(a.content_type.as_deref(), Some("image/jpeg" | "image/jpg" | "image/png" | "image/webp"))
+        && a.size.is_some_and(|n| n > 0 && n <= 16 << 20)
+        && a.digest.as_ref().is_some_and(|d| d.len() == 32)
+        && a.key.as_ref().is_some_and(|k| k.len() == 64)
 }
 
 fn now_ms() -> u64 {
@@ -1205,6 +1253,20 @@ mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_requires_supported_type_size_and_credentials() {
+        let mut a = presage::libsignal_service::proto::AttachmentPointer {
+            content_type: Some("image/jpeg".into()), size: Some(12000),
+            digest: Some(vec![1; 32]), key: Some(vec![2; 64]), ..Default::default()
+        };
+        assert!(is_photo(&a));
+        a.size = Some(u32::MAX);
+        assert!(!is_photo(&a));
+        a.size = Some(100);
+        a.content_type = Some("application/pdf".into());
+        assert!(!is_photo(&a));
+    }
 
     #[test]
     fn only_plain_text_is_editable() {

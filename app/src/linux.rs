@@ -288,20 +288,50 @@ pub fn fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
-/// With NVIDIA's own graphics driver, WebKitGTK's newer way of handing pictures to the screen
-/// often leaves the page blank or white (common on gaming setups like Bazzite). Use its
-/// older, reliable path there, unless the person set this themselves.
+// A VMware adapter can expose both card0 and renderD128 even with guest 3D
+// disabled. In that configuration WebKit DMA-BUF initialization leaves a GLX
+// error that winit reports as GLXBadWindow on the next X11 focus change.
+fn needs_webkit_fallback(sys: &std::path::Path, dri: &std::path::Path, software: bool) -> bool {
+    software || !dri.exists()
+        || sys.join("module/vmwgfx").exists()
+        || sys.join("module/nvidia_drm").exists()
+        || std::fs::read_to_string(sys.join("class/dmi/id/sys_vendor"))
+            .is_ok_and(|vendor| vendor.trim().eq_ignore_ascii_case("VMware, Inc."))
+}
+
 fn configure_webkit_renderer() {
-    let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists()
-        || std::path::Path::new("/sys/module/nvidia_drm").exists();
-    // On software X11 displays, importing a DMA-BUF after the native setup
-    // window has focus can raise GLXBadWindow when WebKit takes focus.
-    let software = !std::path::Path::new("/dev/dri").exists()
-        || std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
-    if (nvidia || software) && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+    use std::path::Path;
+    // Keep an explicit user choice and only change WebKit in this process.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
+        return;
+    }
+    let software = std::env::var("LIBGL_ALWAYS_SOFTWARE")
+        .is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    if Path::new("/proc/driver/nvidia/version").exists()
+        || needs_webkit_fallback(Path::new("/sys"), Path::new("/dev/dri"), software)
+    {
         // Set before GTK or WebKit start any threads.
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
+}
+
+#[test]
+fn vmware_with_a_render_device_still_needs_the_webkit_fallback() {
+    let root = std::env::temp_dir().join(format!("grapevine-graphics-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let dri = root.join("dri");
+    assert!(needs_webkit_fallback(&root, &dri, false));
+    std::fs::create_dir(&dri).unwrap();
+    std::fs::File::create(dri.join("renderD128")).unwrap();
+    assert!(!needs_webkit_fallback(&root, &dri, false));
+    assert!(needs_webkit_fallback(&root, &dri, true));
+    std::fs::create_dir_all(root.join("module/vmwgfx")).unwrap();
+    assert!(needs_webkit_fallback(&root, &dri, false));
+    std::fs::remove_dir(root.join("module/vmwgfx")).unwrap();
+    std::fs::create_dir_all(root.join("class/dmi/id")).unwrap();
+    std::fs::write(root.join("class/dmi/id/sys_vendor"), "VMware, Inc.\n").unwrap();
+    assert!(needs_webkit_fallback(&root, &dri, false));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub fn run(args: crate::Args) -> i32 {

@@ -130,6 +130,7 @@ pub struct State {
     pub incoming: u64,
     /// Fetching messages that arrived while the app was closed.
     pub catching_up: bool,
+    pub photo_result: Option<(u64, bool)>,
 }
 
 pub enum Command {
@@ -137,8 +138,8 @@ pub enum Command {
     Link,
     /// Show this chat's messages (None closes it) and mark it read.
     Open(Option<String>),
-    /// Send a text, optionally as a reply quoting another message, with its link's preview.
-    Send { key: String, text: String, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
+    /// Send text or an image with an optional caption and quote.
+    Send { key: String, text: String, photo: Option<(u64, Arc<crate::photo::ClipboardImage>)>, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
     Edit { key: String, target_ms: u64, text: String },
     /// React to a message with an emoji (`remove` takes this account's reaction back).
     React { key: String, author: String, target_ms: u64, emoji: String, remove: bool },
@@ -575,9 +576,14 @@ async fn handle(
             }
             dirty.set(true);
         }
-        Command::Send { key, text, quote, preview } => {
+        Command::Send { key, text, photo, quote, preview } => {
             let unquotable = quote.as_ref().is_some_and(|q| uuid_type::Uuid::parse_str(&q.author).is_err());
-            match send_text(sender, &key, text, quote, preview).await {
+            let token = photo.as_ref().map(|(id, _)| *id);
+            let result = send_message(sender, &key, text, quote, preview, photo.map(|(_, image)| image)).await;
+            if let Some(id) = token {
+                ui.update(|s| s.photo_result = Some((id, result.is_ok())));
+            }
+            match result {
                 Err(e) => ui.notice(format!("Couldn't send: {e}")),
                 Ok(()) if unquotable => ui.notice("Sent without the quote: Signal couldn't name who wrote that message."),
                 Ok(()) => {}
@@ -940,12 +946,13 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-async fn send_text(
+async fn send_message(
     manager: &mut Mgr,
     key: &str,
     text: String,
     quote: Option<QuoteRef>,
     card: Option<Arc<crate::linkpreview::Card>>,
+    photo: Option<Arc<crate::photo::ClipboardImage>>,
 ) -> Result<(), String> {
     let ts = now_ms();
     let quote = quote.and_then(|q| {
@@ -990,7 +997,25 @@ async fn send_text(
             date: None,
         });
     }
-    let msg = DataMessage { body: Some(text), timestamp: Some(ts), quote, preview, ..Default::default() };
+    let mut attachments = Vec::new();
+    if let Some(photo) = photo {
+        let spec = AttachmentSpec {
+            content_type: "image/png".into(),
+            length: photo.png.len(),
+            file_name: Some("clipboard.png".into()),
+            width: Some(photo.width),
+            height: Some(photo.height),
+            preview: None, voice_note: None, borderless: None, caption: None, blur_hash: None,
+        };
+        // Never send the caption alone if uploading the picture fails.
+        let pointer = manager.upload_attachment(spec, photo.png.clone()).await
+            .map_err(|_| "Signal image upload failed")?
+            .map_err(|_| "Signal rejected the image")?;
+        attachments.push(pointer);
+    }
+    let msg = DataMessage {
+        body: (!text.is_empty()).then_some(text), attachments, timestamp: Some(ts), quote, preview, ..Default::default()
+    };
     send_data(manager, key, msg, ts).await
 }
 

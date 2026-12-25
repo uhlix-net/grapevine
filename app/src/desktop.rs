@@ -90,6 +90,7 @@ struct Shared {
     google_conv: Option<(GoogleConv, Instant)>,
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
+    photo_result: Option<(u64, bool, String)>,
     /// Real typing couldn't be used for the last text: send it the old way (`true` when the
     /// page's Reply is already open for it).
     send_fallback: Option<bool>,
@@ -147,6 +148,13 @@ enum View {
     SignalSetup,
 }
 
+struct ImageDraft {
+    chat: View,
+    file: Arc<crate::photo::ClipboardImage>,
+    thumbnail: egui::TextureHandle,
+    sending: Option<(u64, Instant)>,
+}
+
 struct DeskApp {
     shared: Arc<Mutex<Shared>>,
     #[cfg(windows)]
@@ -168,6 +176,8 @@ struct DeskApp {
     chat_filter: ChatFilter,
     compact: bool,
     compose: String,
+    image_draft: Option<ImageDraft>,
+    photo_token: u64,
     focus_compose: bool,
     confirm_unlink: bool,
     /// What the page was last told about hiding its own list: (hide, page load number).
@@ -323,6 +333,8 @@ impl DeskApp {
             chat_filter: ChatFilter::All,
             compact: screenshot.is_none() && theme::compact(),
             compose,
+            image_draft: None,
+            photo_token: 0,
             focus_compose: false,
             confirm_unlink: false,
             hide_sent: None,
@@ -413,6 +425,14 @@ impl DeskApp {
                     }
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("photo|") {
+                let mut fields = rest.splitn(3, '|');
+                if let Some(token) = fields.next().and_then(|s| s.parse::<u64>().ok()) {
+                    let ok = fields.next() == Some("ok");
+                    let why = fields.next().unwrap_or_default().chars().take(200).collect();
+                    s_ipc.lock().unwrap().photo_result = Some((token, ok, why));
+                    c_ipc.request_repaint();
+                }
             } else if let Some(rest) = body.strip_prefix("send|") {
                 let (flag, why) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
@@ -1262,7 +1282,7 @@ impl DeskApp {
             + (typed_lines as f32 - 1.0) * 19.0
             + notice_h
             + if self.reply_to.is_some() { 54.0 } else { 0.0 }
-            + if self.compose_card().is_some() { 84.0 } else { 0.0 };
+            + if self.image_draft.is_some() || self.compose_card().is_some() { 84.0 } else { 0.0 };
         let compose = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - compose_h), rect.max);
         let body = Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), egui::pos2(rect.max.x, compose.min.y));
         // Keep the conversation readable even on a maximized desktop.
@@ -1273,6 +1293,7 @@ impl DeskApp {
     /// The preview shown above the message box: the box's first link's, while it's being
     /// fetched or once it's ready (not when it failed or was closed).
     fn compose_card(&self) -> Option<(String, Shown)> {
+        if self.image_draft.is_some() { return None; }
         let url = linkpreview::first_url(&self.compose)?;
         if self.link_dismissed.as_deref() == Some(url.as_str()) {
             return None;
@@ -1328,6 +1349,36 @@ impl DeskApp {
     ) -> Option<String> {
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
         let mut out = None;
+        let ready = ready && !self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
+        let id = egui::Id::unique("chat-compose");
+        let has_focus = ui.memory(|m| m.has_focus(id));
+        let mut just_pasted = false;
+        if ready && has_focus && self.settings_tab.is_none() && self.editing.is_none() {
+            let image = ui.input_mut(|i| {
+                let pos = i.events.iter().rposition(|e| matches!(e, egui::Event::PasteImage(_)))?;
+                match i.events.remove(pos) {
+                    egui::Event::PasteImage(img) => Some(img),
+                    _ => None,
+                }
+            });
+            if let Some(img) = image {
+                just_pasted = true;
+                match crate::photo::ClipboardImage::encode(&img) {
+                    Ok(file) => {
+                        if let Some(small) = crate::photo::decode(&file.png) {
+                            self.image_draft = Some(ImageDraft {
+                                chat: self.view.clone(), file: Arc::new(file), sending: None,
+                                thumbnail: ui.ctx().load_texture("clipboard", small, egui::TextureOptions::LINEAR),
+                            });
+                        } else {
+                            self.notice("Could not preview this image.");
+                        }
+                    }
+                    Err(reason) => self.notice(reason),
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink2(egui::vec2(22.0, 12.0))), |ui| {
             if let Some(n) = notice {
                 ui.label(egui::RichText::new(n).small().color(RED));
@@ -1377,6 +1428,25 @@ impl DeskApp {
                 }
                 ui.add_space(6.0);
             }
+            if let Some(draft) = &self.image_draft {
+                let mut remove = false;
+                ui.horizontal(|ui| {
+                    let size = draft.thumbnail.resolution_vec2();
+                    let scale = (110.0 / size.x).min(70.0 / size.y).min(1.0);
+                    ui.set_min_height(72.0);
+                    ui.add(egui::Image::new((draft.thumbnail.id(), size * scale)).corner_radius(8));
+                    ui.vertical(|ui| {
+                        ui.strong(if draft.sending.is_some() { "Sending image…" } else { "Clipboard image" });
+                        ui.weak(format!("{} × {} · PNG", draft.file.width, draft.file.height));
+                    });
+                    if draft.sending.is_none() && ui.button("Remove").clicked() { remove = true; }
+                });
+                if remove {
+                    self.image_draft = None;
+                    self.focus_compose = true;
+                }
+                ui.add_space(6.0);
+            }
             // The preview of the link being written; × sends the message without it.
             if let Some((url, shown)) = self.compose_card() {
                 if compose_preview(ui, pal, &url, &shown) {
@@ -1384,11 +1454,9 @@ impl DeskApp {
                 }
                 ui.add_space(6.0);
             }
-            let id = egui::Id::unique("chat-compose");
-            let has_focus = ui.memory(|m| m.has_focus(id));
             let enter = has_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let mut send = enter;
-            let can_send = ready && !self.compose.trim().is_empty();
+            let can_send = ready && (!self.compose.trim().is_empty() || self.image_draft.is_some());
             let v = ui.visuals().clone();
             egui::Frame::new()
                 .fill(v.extreme_bg_color)
@@ -1403,7 +1471,7 @@ impl DeskApp {
                             .id(id)
                             .frame(egui::Frame::NONE)
                             .margin(egui::Margin::symmetric(2, 8))
-                            .hint_text(hint)
+                            .hint_text(if self.image_draft.is_some() { "Add a caption (optional)" } else { hint })
                             .desired_rows(1)
                             .desired_width((ui.available_width() - actions_w).max(40.0))
                             .interactive(ready);
@@ -1449,10 +1517,20 @@ impl DeskApp {
                     });
                 });
             let pasted = has_focus && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            self.watch_compose_link(ui.ctx(), pasted);
-            if send && ready && !self.compose.trim().is_empty() {
+            if self.image_draft.is_none() { self.watch_compose_link(ui.ctx(), pasted); }
+            if send && ready && !just_pasted && (!self.compose.trim().is_empty() || self.image_draft.is_some()) {
+                if self.sample_chats && self.image_draft.is_some() {
+                    self.notice("Sample chats cannot send images.");
+                    return;
+                }
                 out = Some(self.compose.trim().to_owned());
-                self.compose.clear();
+                if let Some(draft) = &mut self.image_draft {
+                    self.photo_token += 1;
+                    draft.sending = Some((self.photo_token, Instant::now()));
+                    ui.ctx().request_repaint_after(Duration::from_secs(35));
+                } else {
+                    self.compose.clear();
+                }
             }
         });
         out
@@ -1556,9 +1634,11 @@ impl DeskApp {
         });
         let hint_text = if ready { "Write a Signal message" } else { "Signal isn't connected" };
         if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
-            let quote = self.reply_to.take().map(|r| QuoteRef { target_ms: r.target_ms, author: r.author, text: r.text });
-            let preview = self.preview_to_send(&text);
-            self.signal.send(Command::Send { key: key.to_owned(), text, quote, preview });
+            let photo = self.image_draft.as_ref().map(|d| (self.photo_token, d.file.clone()));
+            let reply = if photo.is_some() { self.reply_to.clone() } else { self.reply_to.take() };
+            let quote = reply.map(|r| QuoteRef { target_ms: r.target_ms, author: r.author, text: r.text });
+            let preview = if photo.is_some() { None } else { self.preview_to_send(&text) };
+            self.signal.send(Command::Send { key: key.to_owned(), text, photo, quote, preview });
         }
     }
 
@@ -1728,7 +1808,14 @@ impl DeskApp {
         };
         let ready = ready && self.google_sending.is_none();
         if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
-            if let Some(wv) = &self.webview {
+            if let Some(draft) = &self.image_draft {
+                if let Some(wv) = &self.webview {
+                    let reply = self.reply_to.as_ref().map(|r| (r.key.as_str(), r.from_end, r.text.as_str()));
+                    let script = draft.file.google_script(id, &text, reply, self.photo_token);
+                    self.google_notice = None;
+                    let _ = wv.evaluate_script(&script);
+                }
+            } else if let Some(wv) = &self.webview {
                 let reply = self.reply_to.take();
                 self.google_replying = reply.is_some();
                 // The old way (page script events), kept for when real typing can't be used.
@@ -2472,6 +2559,33 @@ impl eframe::App for DeskApp {
         }
         self.web_mode = mode;
 
+        // Keep an image with its own conversation. A delayed send result must
+        // never clear the draft of a different conversation or a later attempt.
+        if self.image_draft.as_ref().is_some_and(|d| d.chat != self.view) {
+            self.image_draft = None;
+        }
+        if let Some((token, at)) = self.image_draft.as_ref().and_then(|d| d.sending) {
+            let google = matches!(self.view, View::GoogleChat(_));
+            let outcome = if google {
+                self.shared.lock().unwrap().photo_result.take()
+            } else {
+                self.signal.lock().photo_result.take().map(|(t, ok)| (t, ok, String::new()))
+            };
+            if let Some((_, ok, why)) = outcome.filter(|r| r.0 == token) {
+                if ok {
+                    self.image_draft = None;
+                    self.compose.clear();
+                    self.reply_to = None;
+                } else {
+                    if google { self.google_notice = Some(why); }
+                    if let Some(d) = &mut self.image_draft { d.sending = None; }
+                }
+                self.focus_compose = true;
+            } else if google && at.elapsed() > Duration::from_secs(35) {
+                self.google_notice = Some("Send unconfirmed. Check Google's page before retrying.".into());
+                if let Some(d) = &mut self.image_draft { d.sending = None; }
+            }
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.view.clone() {
             View::Web => {
                 if let Some(err) = self.webview_error.clone() {

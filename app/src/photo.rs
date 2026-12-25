@@ -98,3 +98,60 @@ mod tests {
         assert_eq!(decode(file.get_ref()).unwrap().resolution(), [480, 240]);
     }
 }
+
+/// A pasted picture stays local until the user chooses Send. Preserve transparency
+/// and encode the original pixels, independently of the small composer preview.
+pub struct ClipboardImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ClipboardImage {
+    pub fn encode(image: &egui::ColorImage) -> Result<Self, &'static str> {
+        let [w, h] = image.resolution();
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 16_777_216 {
+            return Err("Image too large or empty. Paste a smaller image (up to 16 megapixels).");
+        }
+        let (width, height) = (w as u32, h as u32);
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().map_err(|_| "Could not create the PNG.")?;
+            let rgba: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+            writer.write_image_data(&rgba).map_err(|_| "Could not encode this image.")?;
+            writer.finish().map_err(|_| "Could not finish this image.")?;
+        }
+        if png.len() > 16 << 20 {
+            return Err("PNG exceeds 16 MiB. Paste a smaller image.");
+        }
+        Ok(Self { png, width, height })
+    }
+
+    pub fn google_script(&self, id: &str, caption: &str, reply: Option<(&str, usize, &str)>, token: u64) -> String {
+        let payload = serde_json::json!([id, caption, STANDARD.encode(&self.png), reply, token]);
+        format!("if(location.origin==='https://messages.google.com') window.__smsDeskPhoto(...{payload})")
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_png_preserves_pixels_and_transparency() {
+        let image = egui::ColorImage::from_rgba_unmultiplied([2, 1], &[255,0,0,128, 1,2,3,255]);
+        let photo = ClipboardImage::encode(&image).unwrap();
+        assert_eq!((photo.width, photo.height), (2,1));
+        let pixels = image::load_from_memory(&photo.png).unwrap().to_rgba8();
+        assert_eq!(pixels.as_raw(), &[255,0,0,128, 1,2,3,255]);
+    }
+
+    #[test]
+    fn oversized_clipboard_rejected() {
+        assert!(ClipboardImage::encode(&egui::ColorImage::new([8193, 1], vec![egui::Color32::BLACK; 8193])).is_err());
+    }
+}

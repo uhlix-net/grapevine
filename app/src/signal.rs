@@ -927,7 +927,8 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
                 let download = manager.get_attachment(&pointer);
                 let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(25), download).await else { continue };
                 if !photo.active() || bytes.len() > 16 << 20 { continue; }
-                if let Ok(Some(img)) = tokio::task::spawn_blocking(move || crate::photo::decode(&bytes)).await {
+                if let Ok(Some((img, bytes))) = tokio::task::spawn_blocking(move || crate::photo::decode(&bytes).map(|img| (img, bytes))).await {
+                    photo.keep(bytes);
                     photo.show(&ctx, img);
                 }
             }

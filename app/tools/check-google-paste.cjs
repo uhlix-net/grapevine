@@ -177,6 +177,33 @@ async function check() {
         await click(at);
         assert.equal(await finish(10), "missed");
         assert.equal(await page.evaluate(() => trusted), 2);
+        // The full-size request finds the picture behind a thumbnail the app was sent.
+        const full = await page.evaluate(async () => {
+            history.pushState({}, "", "/web/conversations/abc");
+            const list = document.createElement("mws-messages-list");
+            const canvas = document.createElement("canvas");
+            canvas.width = 1200; canvas.height = 900;
+            const img = new Image();
+            img.src = canvas.toDataURL("image/png");
+            await img.decode();
+            const wrapper = document.createElement("mws-message-wrapper");
+            const part = document.createElement("mws-image-message-part");
+            part.append(img); wrapper.append(part); list.append(wrapper); document.body.append(list);
+            const sent = [];
+            window.ipc = { postMessage: msg => sent.push(msg) };
+            const size = async data => {
+                const i = new Image(); i.src = "data:image/jpeg;base64," + data; await i.decode();
+                return [i.naturalWidth, i.naturalHeight];
+            };
+            await new Promise(r => setTimeout(r, 1500));
+            const report = sent.find(m => m.startsWith("msgs|"));
+            const key = report.split("\x1f").at(-1).split("\x1e")[0];
+            window.__smsDeskFullPhoto("not-a-picture", 1);
+            window.__smsDeskFullPhoto(key, 2);
+            const answers = sent.filter(m => m.startsWith("full|"));
+            return [await size(key), answers.length, answers[0].split("|")[1], await size(answers[0].split("|")[2])];
+        });
+        assert.deepEqual(full, [[480, 360], 1, "2", [1200, 900]]);
         console.log("Google photo paste and trusted file selection checks passed.");
     } finally {
         await browser.close();

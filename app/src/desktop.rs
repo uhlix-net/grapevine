@@ -76,6 +76,7 @@ struct Shared {
     reports: u32,
     /// The conversations the page lists.
     google_chats: Vec<GoogleChat>,
+    edited_chats: std::collections::HashSet<String>,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(bool, String, String)>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
@@ -109,6 +110,7 @@ enum RowAction {
 enum BubbleAction {
     React(String),
     Reply,
+    Edit,
 }
 
 /// The message a reply being written quotes.
@@ -174,6 +176,7 @@ struct DeskApp {
     /// A short note at the top of the list (how a chat action went), with when it was set.
     list_notice: Option<(String, Instant)>,
     /// A Signal chat waiting for "Delete" to be confirmed: (key, name).
+    editing: Option<(String, u64, String, String)>,
     confirm_delete: Option<(String, String)>,
     /// `--sample-chats`: open the first row's menu once, so the check picture shows it.
     open_sample_menu: bool,
@@ -301,6 +304,7 @@ impl DeskApp {
             page_list_shown: false,
             show_archived: false,
             list_notice: None,
+            editing: None,
             confirm_delete: None,
             open_sample_menu: sample_chats && !sample_google,
             theme: theme_choice,
@@ -374,6 +378,9 @@ impl DeskApp {
             } else if let Some(rest) = body.strip_prefix("msgs|") {
                 if let Some(conv) = combined::parse_google_messages(rest) {
                     if let Ok(mut s) = s_ipc.lock() {
+                        if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_edit(prev, &conv)) {
+                            s.edited_chats.insert(conv.id.clone());
+                        }
                         s.google_conv = Some((conv, Instant::now()));
                     }
                 }
@@ -730,6 +737,7 @@ impl DeskApp {
             Source::Messages => {
                 self.page_list_shown = false;
                 self.web_requested = false;
+                self.shared.lock().unwrap().edited_chats.remove(&row.key);
                 if self.view != View::GoogleChat(row.key.clone()) {
                     self.compose.clear();
                     self.google_notice = None;
@@ -860,6 +868,12 @@ impl DeskApp {
         let key = row.key.clone();
         match action {
             RowAction::Google(act) => {
+                if act == "read" {
+                    let mut s = self.shared.lock().unwrap();
+                    if s.edited_chats.remove(&key) && !s.google_chats.iter().any(|c| c.id == key && c.unread) {
+                        return;
+                    }
+                }
                 if !combined::safe_id(&key) {
                     return;
                 }
@@ -889,7 +903,14 @@ impl DeskApp {
 
     fn rows(&self) -> Vec<Row> {
         // A service that's turned off keeps its chats out of the list.
-        let google = if self.is_on(Source::Messages) { self.shared.lock().unwrap().google_chats.clone() } else { Vec::new() };
+        let google = if self.is_on(Source::Messages) {
+            let s = self.shared.lock().unwrap();
+            let mut chats = s.google_chats.clone();
+            for chat in &mut chats {
+                chat.unread |= s.edited_chats.contains(&chat.id);
+            }
+            chats
+        } else { Vec::new() };
         let sig = if self.is_on(Source::Signal) { self.signal.lock().chats.clone() } else { Vec::new() };
         combined::merge(&google, &sig, chrono::Local::now())
     }
@@ -1453,10 +1474,20 @@ impl DeskApp {
                     }
                     let now = chrono::Local::now();
                     let previews = self.previews.clone();
-                    for m in &messages {
-                        let time = combined::time_label(m.time_ms as i64, now);
+                    for (i, m) in messages.iter().enumerate() {
+                        let mut time = if messages.get(i+1).is_some_and(|next| combined::within_minute(m.time_ms, next.time_ms)) {
+                            String::new()
+                        } else {
+                            combined::time_label(m.time_ms as i64, now)
+                        };
+                        if m.edited {
+                            time = format!("Edited  {time}");
+                        }
                         let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), &time));
                         match culled(ui, place, |ui| bubble(ui, m, pal, &time, ready, ready, &previews)) {
+                            Some(BubbleAction::Edit) => {
+                                self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
+                            }
                             Some(BubbleAction::React(emoji)) => {
                                 // Picking the reaction already chosen takes it back, as in Signal.
                                 let remove = m.mine.as_deref() == Some(emoji.as_str());
@@ -1597,14 +1628,23 @@ impl DeskApp {
                         let m = signal::Message {
                             text,
                             outgoing: it.outgoing,
+                            editable: it.outgoing && it.media.is_empty() && !it.key.is_empty(),
                             sender: if it.outgoing { String::new() } else { it.sender.clone() },
                             time_ms: i as u64,
                             quote,
                             ..Default::default()
                         };
-                        // Google's reactions aren't offered here, but replies are.
-                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, &it.time, &it.sender));
-                        if let Some(BubbleAction::Reply) = culled(ui, place, |ui| bubble(ui, &m, pal, &it.time, false, ready, &previews)) {
+                        let stamp = combined::google_stamp(&c.items, i);
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender));
+                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, false, ready, &previews));
+                        if matches!(action, Some(BubbleAction::Edit)) {
+                            open_page = true;
+                            if let Some(wv) = &self.webview {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.__smsDeskEdit&&window.__smsDeskEdit({},{})", js_string(id), js_string(&it.key)
+                                ));
+                            }
+                        } else if matches!(action, Some(BubbleAction::Reply)) {
                             let who = if it.outgoing {
                                 "You".to_owned()
                             } else if !it.sender.is_empty() {
@@ -2402,6 +2442,25 @@ impl eframe::App for DeskApp {
             self.settings_dialog(&ctx, tab);
         }
 
+        if let Some((key, target_ms, original, mut text)) = self.editing.take() {
+            let mut save = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::unique("edit-sent")).show(&ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Edit sent message");
+                ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    let changed = !text.trim().is_empty() && text.trim() != original.trim();
+                    save = ui.add_enabled(changed, egui::Button::new("Save edit")).clicked();
+                });
+            });
+            if save {
+                self.signal.send(Command::Edit { key, target_ms, text: text.trim().to_owned() });
+            } else if !cancel && !modal.should_close() {
+                self.editing = Some((key, target_ms, original, text));
+            }
+        }
         self.sync_page_list();
         let dark = self.palette(&ctx).dark;
         let state = (dark, ctx.input(|i| i.focused), ctx.system_theme());
@@ -3017,24 +3076,24 @@ fn bubble(
 
     // The buttons beside the bubble (drawn only while the pointer is on this message), the
     // smiley nearest the bubble.
-    let tools: Vec<bool> = match (can_react, can_reply) {
-        (true, true) if m.outgoing => vec![false, true],
-        (true, true) => vec![true, false],
-        (true, false) => vec![true],
-        (false, true) => vec![false],
-        (false, false) => Vec::new(),
-    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tool { React, Reply, Edit }
+    let mut tools = Vec::new();
+    if can_react { tools.push(Tool::React); }
+    if can_reply { tools.push(Tool::Reply); }
+    if can_reply && m.outgoing && m.editable { tools.push(Tool::Edit); }
+    if m.outgoing { tools.reverse(); }
     let tool_w = 26.0;
     let strip_w = tools.len() as f32 * (tool_w + 2.0);
     let spacing = ui.spacing().item_spacing.x;
-    // (is the smiley, its place, its response)
-    let tool_strip = |ui: &mut egui::Ui| -> Vec<(bool, Rect, egui::Response)> {
+    // Tool, position and click response.
+    let tool_strip = |ui: &mut egui::Ui| -> Vec<(Tool, Rect, egui::Response)> {
         tools
             .iter()
-            .map(|&smiley| {
+            .map(|&tool| {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(tool_w, 26.0), Sense::click());
                 ui.add_space(2.0 - spacing);
-                (smiley, r, resp)
+                (tool, r, resp)
             })
             .collect()
     };
@@ -3120,7 +3179,8 @@ fn bubble(
     let popup_id = egui::Id::unique(("react", m.time_ms, m.author.as_str()));
     let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let pointer_here = popup_open || ui.rect_contains_pointer(row.response.rect);
-    for (smiley, rect, resp) in buttons {
+    for (tool, rect, resp) in buttons {
+        let smiley = tool == Tool::React;
         if pointer_here {
             let v = ui.visuals();
             if resp.hovered() || (smiley && popup_open) {
@@ -3128,9 +3188,17 @@ fn bubble(
             }
             if smiley {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "🙂", FontId::proportional(15.0), v.text_color());
+            } else if tool == Tool::Edit {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Edit", FontId::proportional(12.0), v.text_color());
             } else {
                 draw_reply_arrow(ui.painter(), rect.center(), v.text_color());
             }
+        }
+        if tool == Tool::Edit {
+            if resp.on_hover_text(if can_react { "Edit message" } else { "Edit in Google Messages if available" }).clicked() {
+                picked = Some(BubbleAction::Edit);
+            }
+            continue;
         }
         if !smiley {
             if resp.on_hover_text("Reply").clicked() {

@@ -13,6 +13,7 @@ mod capture;
 mod cdp;
 mod combined;
 mod linkpreview;
+mod photo;
 #[cfg(target_os = "linux")]
 mod linux;
 mod protocols;
@@ -167,8 +168,38 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   const msgList = () => document.querySelector('mws-messages-list') ||
     document.querySelector('mws-conversation-container [role="log"]') || document.querySelector('[role="log"]');
   const TIME = /\b(\d{1,2}:\d{2}\s?(?:[AaPp]\.?\s?[Mm]\.?)?)/;
-  const mediaOf = w => {
-    if (w.querySelector('mws-image-message-part, mws-image-part, img[src^="blob:"], img[src*="googleusercontent"]')) return 'Photo';
+  // Use only pixels already displayed by Messages. A cross-origin canvas can
+  // refuse readback, in which case the normal Open in Messages link remains.
+  const thumbs = new WeakMap();
+  const photosOf = (w, quote) => {
+    const result = [];
+    const images = w.querySelectorAll('mws-image-message-part img, mws-image-part img, img[src^="blob:"], img[src^="data:image/"], img[src*="googleusercontent"]');
+    for (const img of images) {
+      if (result.length >= 8) break;
+      if ((quote && quote.contains(img)) || img.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part')) continue;
+      if (!img.complete || !img.naturalWidth || !img.naturalHeight) continue;
+      const src = img.currentSrc || img.src;
+      let cached = thumbs.get(img);
+      if (!cached || cached.src !== src) {
+        cached = {src, data: ''};
+        try {
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, 480 / Math.max(img.naturalWidth, img.naturalHeight));
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          const data = canvas.toDataURL('image/jpeg', 0.84).split(',')[1];
+          if (data && data.length <= 262144) cached.data = data;
+        } catch (_) {}
+        thumbs.set(img, cached);
+      }
+      if (cached.data) result.push(cached.data);
+    }
+    return result;
+  };
+  const mediaOf = (w, quote) => {
+    if ([...w.querySelectorAll('mws-image-message-part, mws-image-part, img[src^="blob:"], img[src*="googleusercontent"]')]
+        .some(e => !(quote && quote.contains(e)) && !e.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part'))) return 'Photo';
     if (w.querySelector('mws-video-message-part, video')) return 'Video';
     if (w.querySelector('mws-audio-message-part, audio')) return 'Voice message';
     if (w.querySelector('mws-attachment-message-part, mws-file-message-part, [data-e2e-attachment]')) return 'Attachment';
@@ -193,7 +224,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     const lr = list.getBoundingClientRect();
     const mid = lr.left + lr.width / 2;
     const out = [];
-    [...list.querySelectorAll('mws-message-wrapper, mws-tombstone-message-wrapper')].slice(-150).forEach(w => {
+    let remaining = 32;
+    [...list.querySelectorAll('mws-message-wrapper, mws-tombstone-message-wrapper')].slice(-150).reverse().forEach(w => {
       if (w.tagName.toLowerCase() === 'mws-tombstone-message-wrapper') {
         const t = clean(w.innerText);
         if (t) out.push(['d', '0', '', t, '', ''].join('\x1f'));
@@ -205,7 +237,9 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         .find(e => !qEl || !qEl.contains(e));
       let text = textEl ? keep(textEl.innerText) : '';
       const quote = qEl ? clean(qEl.innerText).slice(0, 300) : '';
-      const media = mediaOf(w);
+      const photos = remaining ? photosOf(w, qEl).slice(0, remaining) : [];
+      remaining -= photos.length;
+      const media = photos.length ? 'Photo' : mediaOf(w, qEl);
       let outgoing;
       const attr = w.getAttribute('is-outgoing');
       if (attr === 'true' || attr === 'false') outgoing = attr === 'true';
@@ -225,9 +259,9 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       }
       if (!text && !media) text = keep(w.innerText);
       if (!text && !media) return;
-      out.push(['m', outgoing ? '1' : '0', sender, text, clean(time), media, quote, msgKey(w)].join('\x1f'));
+      out.push(['m', outgoing ? '1' : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
     });
-    return id + '|1|' + out.join('\x1e');
+    return id + '|1|' + out.reverse().join('\x1e');
   };
   const reportConv = () => {
     try {

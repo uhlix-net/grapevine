@@ -89,6 +89,7 @@ pub struct GoogleItem {
     pub time: String,
     /// "Photo", "Video", "Voice message" or "Attachment" for messages the app can't show.
     pub media: String,
+    pub photos: Vec<crate::photo::Photo>,
     /// The message this one replies to, as the page shows it ("Ann: see you"), if any.
     pub quote: String,
     /// How the page names this message, so a reply can find it again after more arrive.
@@ -105,7 +106,7 @@ pub struct GoogleConv {
 }
 
 /// Reads "<id>|<found>|<records>": records split by \x1e, fields by \x1f (kind, sent, sender,
-/// text, time, media, and then optionally the quoted message and the message's key).
+/// text, time, media, and then optionally the quoted message and the message's key, followed by JPEG thumbnails).
 pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
     let mut parts = body.splitn(3, '|');
     let id = parts.next()?;
@@ -114,6 +115,7 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
     if !safe_id(id) {
         return None;
     }
+    let mut remaining = 32;
     let items = rest
         .split('\x1e')
         .filter_map(|rec| {
@@ -127,6 +129,12 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
                 sender: f[2].trim().to_owned(),
                 text: f[3].trim().to_owned(),
                 time: f[4].trim().to_owned(),
+                photos: if f[0] == "m" && f[5] == "Photo" {
+                    let photos: Vec<_> = f.iter().skip(8).filter(|s| !s.is_empty() && s.len() <= 262144)
+                        .take(remaining.min(8)).map(|s| crate::photo::Photo::new(s.as_bytes())).collect();
+                    remaining -= photos.len();
+                    photos
+                } else { Vec::new() },
                 media: f[5].trim().to_owned(),
                 quote: f.get(6).map(|q| q.trim().to_owned()).unwrap_or_default(),
                 key: f.get(7).map(|k| k.trim().to_owned()).filter(|k| safe_key(k)).unwrap_or_default(),

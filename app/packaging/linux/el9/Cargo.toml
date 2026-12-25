@@ -16,6 +16,7 @@ webkit40 = []
 
 [dependencies]
 png = "0.18"
+base64 = "0.22"
 
 # "clipboard": copy and paste in the app's own text boxes.
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }

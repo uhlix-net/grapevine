@@ -291,7 +291,7 @@ impl DeskApp {
         let previews = Previews::new(ctx, screenshot.is_some());
         let mut compose = String::new();
         if sample_chats {
-            view = fill_samples(&shared, &signal, sample_google, &previews);
+            view = fill_samples(ctx, &shared, &signal, sample_google, &previews);
             if sample_google {
                 // The sample Google chat shows a link being written, with its preview.
                 compose = format!("Here's the parking info: {SAMPLE_LINK_2}");
@@ -403,11 +403,12 @@ impl DeskApp {
                 }
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("msgs|") {
-                if let Some(conv) = combined::parse_google_messages(rest) {
+                if let Some(mut conv) = combined::parse_google_messages(rest) {
                     if let Ok(mut s) = s_ipc.lock() {
                         if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_edit(prev, &conv)) {
                             s.edited_chats.insert(conv.id.clone());
                         }
+                        crate::photo::google(&c_ipc, &mut conv, s.google_conv.as_ref().map(|(c, _)| c));
                         s.google_conv = Some((conv, Instant::now()));
                     }
                 }
@@ -1512,7 +1513,7 @@ impl DeskApp {
                         if m.edited {
                             time = format!("Edited  {time}");
                         }
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), &time));
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), &time));
                         match culled(ui, place, |ui| bubble(ui, m, pal, &time, ready, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
@@ -1643,7 +1644,7 @@ impl DeskApp {
                             continue;
                         }
                         let mut text = it.text.clone();
-                        if !it.media.is_empty() {
+                        if !it.media.is_empty() && !it.photos.iter().any(|p| p.texture().is_some()) {
                             let icon = match it.media.as_str() {
                                 "Photo" => "📷",
                                 "Video" => "🎬",
@@ -1655,6 +1656,7 @@ impl DeskApp {
                         }
                         let quote = (!it.quote.is_empty()).then(|| split_quote(&it.quote));
                         let m = signal::Message {
+                            photos: it.photos.clone(),
                             text,
                             outgoing: it.outgoing,
                             editable: it.outgoing && it.media.is_empty() && !it.key.is_empty(),
@@ -1664,7 +1666,7 @@ impl DeskApp {
                             ..Default::default()
                         };
                         let stamp = combined::google_stamp(&c.items, i);
-                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender));
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m)));
                         let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, false, ready, &previews));
                         if matches!(action, Some(BubbleAction::Edit)) {
                             open_page = true;
@@ -1684,7 +1686,7 @@ impl DeskApp {
                             self.reply_to = Some(Reply {
                                 view: View::GoogleChat(id.to_owned()),
                                 who,
-                                text: m.text.clone(),
+                                text: if m.text.is_empty() { "Photo".into() } else { m.text.clone() },
                                 target_ms: 0,
                                 author: String::new(),
                                 key: it.key.clone(),
@@ -1693,7 +1695,7 @@ impl DeskApp {
                             self.focus_compose = true;
                         }
                         if !it.media.is_empty() {
-                            // Pictures and files are shown by Google's own page.
+                            // Keep access to the original and to unsupported files.
                             let layout = if it.outgoing {
                                 egui::Layout::right_to_left(egui::Align::Min)
                             } else {
@@ -3070,6 +3072,10 @@ fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) 
     inner.inner
 }
 
+fn photo_layout(m: &signal::Message) -> Vec<egui::TextureId> {
+    m.photos.iter().filter_map(|p| p.texture().map(|t| t.id())).collect()
+}
+
 /// One message bubble with the message it quotes (if it's a reply) and its reactions. Hovering
 /// shows small buttons beside it: a smiley that offers quick reactions (`can_react`) and a
 /// Reply arrow (`can_reply`). Returns what was picked.
@@ -3098,7 +3104,10 @@ fn bubble(
     let text_size = if jumbo { 32.0 } else { 14.5 };
     // Size the bubble to its text (up to max_w), so short messages get short bubbles.
     let p = ui.painter();
+    let pictures: Vec<_> = m.photos.iter().filter_map(|p| p.texture()).collect();
+    let hide_label = m.attachment_only && !pictures.is_empty() && pictures.len() == m.photos.len();
     let natural = [
+        if pictures.is_empty() { 0.0 } else { 288.0 },
         // Each line of a message that has several.
         m.text
             .lines()
@@ -3207,7 +3216,14 @@ fn bubble(
                         ui.painter().rect_filled(Rect::from_min_size(q.min, egui::vec2(3.0, q.height())), left, bar);
                         ui.add_space(3.0);
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(&m.text).size(text_size).color(color)).wrap());
+                    for texture in pictures {
+                        let size = texture.resolution_vec2();
+                        let scale = (content_w / size.x).min(300.0 / size.y).min(1.0);
+                        ui.add(egui::Image::new((texture.id(), size * scale)).corner_radius(8));
+                    }
+                    if !hide_label && !m.text.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(&m.text).size(text_size).color(color)).wrap());
+                    }
                     if !matches!(link, LinkView::None) {
                         ui.add_space(4.0);
                         let tint = if m.outgoing || pal.dark {
@@ -3660,7 +3676,9 @@ fn forget_signal_folder() {
 }
 
 /// `--sample-chats`: made-up chats and messages for checking the layout (nothing is sent).
-fn fill_samples(shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_google: bool, previews: &Previews) -> View {
+fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_google: bool, previews: &Previews) -> View {
+    let photo = crate::photo::Photo::new(b"sample");
+    photo.show(ctx, sample_picture([145, 195, 235], [250, 197, 135], [60, 105, 78]));
     previews.put(Card {
         url: SAMPLE_LINK_1.into(),
         site: "Trail Notes".into(),
@@ -3700,6 +3718,7 @@ fn fill_samples(shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_googl
             text: text.into(),
             time: time.into(),
             media: media.into(),
+            photos: if media == "Photo" { vec![photo.clone()] } else { vec![] },
             ..Default::default()
         };
         let mut answer = item(false, true, "Perfect, see you then 👍", "8:07 AM", "");
@@ -3772,7 +3791,7 @@ fn fill_samples(shared: &Arc<Mutex<Shared>>, signal: &SignalHandle, sample_googl
         tickets,
         m(6, true, &format!("Found the trail for Saturday: {SAMPLE_LINK_1}")),
         m(5, false, "Parking is at www.example.net/lot-b"),
-        m(3, false, "Great. Are we still on for Saturday?"),
+        signal::Message { photos: vec![photo], ..m(3, false, "Great. Are we still on for Saturday?") },
         drive,
         m(1, true, "😂👍"),
     ];

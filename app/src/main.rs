@@ -304,6 +304,65 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       ...[...document.querySelectorAll('button')].filter(b => /^\s*send\b(?!.*feedback)/i.test(btnLabel(b))),
     ])].filter(usable);
   };
+  // Never send a caption by itself or include an attachment left in a page draft.
+  const photoDraft = root => root.querySelector(
+    'mws-attachment-preview, mws-attachment-chip, mws-image-preview, mws-media-preview, ' +
+    '[data-e2e-attachment-preview], [class*="attachment-preview"], img[src^="blob:"], img[src^="data:image/"]');
+  const draftRoot = box => box && box.closest('mws-message-compose, form');
+  const hasPhotoDraft = box => {
+    const root = draftRoot(box);
+    return root && (photoDraft(root) || [...root.querySelectorAll('input[type=file]')].some(i => i.files.length));
+  };
+  window.__smsDeskPhoto = async (id, caption, data, reply, token) => {
+    const post = (ok, why = '') => window.ipc.postMessage('photo|' + token + '|' + (ok ? 'ok' : 'fail') + '|' + why);
+    const checkPage = "Check the draft in Google's page before retrying.";
+    try {
+      if (convId() !== id) return post(false, 'The chat changed.');
+      if (reply && await window.__smsDeskReplyOpen(id, ...reply) !== 'ok')
+        return post(false, 'Could not open Reply. Cancel the quote to send without it.');
+      const box = composeBox(), root = draftRoot(box);
+      const current = () => location.origin === 'https://messages.google.com' && convId() === id &&
+        box && box.isConnected && composeBox() === box && root && root.isConnected;
+      if (!current() || hasPhotoDraft(box) || normText(boxText(box))) return post(false, checkPage);
+      const file = new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], 'clipboard.png', {type:'image/png'});
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      box.focus();
+      const input = [...root.querySelectorAll('input[type=file]')].find(i =>
+        !i.disabled && !i.capture && (!i.accept || /image\/(png|\*)|\.png/i.test(i.accept)));
+      if (input) {
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+      } else {
+        box.dispatchEvent(new ClipboardEvent('paste', {clipboardData:transfer, bubbles:true, cancelable:true}));
+      }
+      for (let n = 0; n < 60 && current() && !photoDraft(root); n++) await sleep(100);
+      if (!current() || !photoDraft(root)) return post(false, checkPage);
+      if (caption) {
+        box.focus();
+        document.execCommand('insertText', false, caption);
+        if (box.tagName === 'TEXTAREA' && !box.value) {
+          box.value = caption;
+          box.dispatchEvent(new Event('input', {bubbles:true}));
+        }
+      }
+      for (let n = 0; n < 100; n++) {
+        await sleep(100);
+        if (!current() || !photoDraft(root)) return post(false, checkPage);
+        const button = root.querySelector('mws-message-send-button button, button[data-e2e-send-text-button]') ||
+          findSendButtons(box).find(b => root.contains(b));
+        if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
+            root.querySelector('[aria-busy="true"], [role=progressbar]') || normText(boxText(box)) !== normText(caption)) continue;
+        button.click();
+        for (let j = 0; j < 60 && current(); j++) {
+          await sleep(100);
+          if (current() && !photoDraft(root) && !normText(boxText(box))) return post(true);
+        }
+        return post(false, 'Send unconfirmed. Check the conversation before retrying.');
+      }
+      post(false, checkPage);
+    } catch (_) { post(false, checkPage); }
+  };
   // Real typing: the app types and presses keys through the browser's own input (as a person
   // would), and these only find, focus and check things on the page. They never change the
   // text, and they report no message text back.
@@ -311,6 +370,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     if (convId() !== id) return 'fail:the chat is not open on the page';
     const box = composeBox();
     if (!box) return 'fail:the message box was not found';
+    if (hasPhotoDraft(box)) return 'fail:check the attachment in the Google draft first';
     box.scrollIntoView({ block: 'nearest' });
     box.focus();
     // Everything in the box is selected, so the typing replaces any leftover draft.
@@ -368,6 +428,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         'mws-autosize-textarea textarea, mws-message-compose [contenteditable="true"], [contenteditable="true"][role="textbox"]') ||
         document.querySelector('textarea');
       if (!box) return post(false, 'the message box was not found');
+      if (hasPhotoDraft(box)) return post(false, 'check the attachment in the Google draft first');
       const isArea = box.tagName === 'TEXTAREA';
       const current = () => isArea ? box.value : (box.innerText || box.textContent || '');
       const norm = s => clean((s || '').replace(/ /g, ' '));

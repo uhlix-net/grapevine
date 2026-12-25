@@ -2,6 +2,7 @@
 name = "grapevine"
 version = "0.4.0"
 edition = "2021"
+build = "src/icon_build.rs"
 description = "Grapevine: a tiny native window for Google Messages for Web and Signal, using the web engine the system already has (WebView2 on Windows, WebKitGTK on Linux)."
 # Grapevine links the Signal libraries (presage, libsignal), which are AGPL-3.0, so the
 # program as a whole is under AGPL-3.0.

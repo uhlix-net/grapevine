@@ -681,37 +681,12 @@ pub fn page_looks_connected(url: &str) -> bool {
         && !["welcome", "authentication", "signin", "sign-in", "setup", "pair", "qr"].iter().any(|w| lower.contains(w))
 }
 
-/// The app's icon: a neutral blue speech bubble with three dots (not any company's logo).
+/// Shared window, taskbar and Linux launcher artwork.
 pub fn icon_rgba() -> (Vec<u8>, u32) {
-    let n = 64usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    let r = 16.0f32;
-    let body_h = 51.0f32;
-    let inside_round = |x: f32, y: f32| -> bool {
-        let cx = x.clamp(r, n as f32 - r);
-        let cy = y.clamp(r, body_h - r);
-        (x - cx).powi(2) + (y - cy).powi(2) <= r * r
-    };
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let mut on = fy < body_h && inside_round(fx, fy);
-            if fy >= body_h - 1.0 {
-                let t = (fy - (body_h - 1.0)) / (n as f32 - body_h + 1.0);
-                on |= fx >= 14.0 - 3.0 * t && fx <= 31.0 - 20.0 * t;
-            }
-            let mut c = if on { [52u8, 120, 246, 255] } else { [0, 0, 0, 0] };
-            for i in 0..3 {
-                let dx = fx - (19.0 + 13.0 * i as f32);
-                let dy = fy - body_h / 2.0;
-                if on && dx * dx + dy * dy <= 20.0 {
-                    c = [255, 255, 255, 255];
-                }
-            }
-            rgba[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&c);
-        }
-    }
-    (rgba, n as u32)
+    let icon = image::load_from_memory(include_bytes!("icons/grapevine-v2.png"))
+        .expect("bundled Grapevine icon").into_rgba8();
+    let size = icon.width();
+    (icon.into_raw(), size)
 }
 
 /// `--write-icon <file.png>`: saves the icon (used when building the Linux package).

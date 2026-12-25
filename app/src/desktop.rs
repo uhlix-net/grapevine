@@ -3577,23 +3577,16 @@ fn about_panel(ui: &mut egui::Ui, pal: &Palette, height: f32) {
     });
 }
 
-/// A neutral speech-bubble mark (not any company's logo).
 fn draw_logo(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    let p = ui.painter();
-    let blue = Color32::from_rgb(52, 120, 246);
-    let body = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + size * 0.8));
-    p.rect_filled(body, size * 0.25, blue);
-    let tail = vec![
-        egui::pos2(rect.min.x + size * 0.22, body.max.y - 1.0),
-        egui::pos2(rect.min.x + size * 0.48, body.max.y - 1.0),
-        egui::pos2(rect.min.x + size * 0.18, rect.max.y),
-    ];
-    p.add(egui::Shape::convex_polygon(tail, blue, egui::Stroke::NONE));
-    for i in 0..3 {
-        let c = egui::pos2(body.min.x + size * (0.3 + 0.2 * i as f32), body.center().y);
-        p.circle_filled(c, size * 0.07, Color32::WHITE);
-    }
+    let id = egui::Id::unique("grapevine-logo");
+    let logo = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let (rgba, n) = crate::icon_rgba();
+        let image = egui::ColorImage::from_rgba_unmultiplied([n as usize; 2], &rgba);
+        let logo = ui.ctx().load_texture("grapevine-logo", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, logo.clone()));
+        logo
+    });
+    ui.image((logo.id(), egui::vec2(size, size)));
 }
 
 /// Signal's encrypted database and its key live here.
@@ -3775,6 +3768,24 @@ fn use_windows_fonts(ctx: &egui::Context) {
     }
 }
 
+// The windowing backend sets ICON_SMALL. Supply ICON_BIG explicitly for the taskbar.
+#[cfg(windows)]
+fn set_taskbar_icon(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, SendMessageW, ICON_BIG, WM_SETICON};
+
+    let Ok(handle) = cc.window_handle() else { return };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else { return };
+    let Some(instance) = win.hinstance else { return };
+    // Resource 1 belongs to this executable. LoadIconW returns a shared handle.
+    unsafe {
+        let icon = LoadIconW(instance.get() as _, 1usize as *const u16);
+        if !icon.is_null() {
+            SendMessageW(win.hwnd.get() as _, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
+    }
+}
+
 pub fn run(args: Args) -> i32 {
     let (rgba, size) = crate::icon_rgba();
     let quiet = args.screenshot.is_some();
@@ -3798,7 +3809,10 @@ pub fn run(args: Args) -> i32 {
             #[cfg(target_os = "linux")]
             crate::linux::fonts(&cc.egui_ctx);
             #[cfg(windows)]
-            use_windows_fonts(&cc.egui_ctx);
+            {
+                use_windows_fonts(&cc.egui_ctx);
+                set_taskbar_icon(cc);
+            }
             Ok(Box::new(DeskApp::new(&cc.egui_ctx, args)))
         }),
     );

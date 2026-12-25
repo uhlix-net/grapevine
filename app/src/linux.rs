@@ -173,6 +173,15 @@ impl WebView {
         self.host.resize(w, h);
         self.host.move_(x, y);
     }
+    // GTK can reposition a popup when mapping or resizing it. Clip the actual
+    // X11 child as well so it cannot paint over or intercept clicks in native
+    // chats. Keep WebKit mapped for message layout and page updates.
+    pub fn set_background(&self, background: bool) {
+        if let Some(child) = self.host.window() {
+            let clip = background.then(gtk::cairo::Region::create);
+            child.shape_combine_region(clip.as_ref(), 0, 0);
+        }
+    }
     pub fn set_visible(&self, visible: bool) {
         self.host.set_visible(visible);
     }

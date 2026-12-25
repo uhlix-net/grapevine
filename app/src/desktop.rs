@@ -179,6 +179,8 @@ struct DeskApp {
     open_sample_menu: bool,
     /// The chosen colour theme (an index into theme::THEMES).
     theme: usize,
+    // Reassert native decorations after startup, activation and OS appearance changes.
+    frame_theme: Option<(bool, bool, Option<egui::Theme>)>,
     /// The page's light/dark setting last sent to the web view.
     web_theme_sent: Option<bool>,
     qr: Option<(String, egui::TextureHandle)>,
@@ -187,10 +189,8 @@ struct DeskApp {
     /// The person asked to see Google's page (new chat, a menu action, the status button), so
     /// it isn't swapped for the app's own screen once signed in.
     web_requested: bool,
-    /// When the open Google chat was picked (to fall back to the page if it can't be read).
+    /// When the open Google chat was picked.
     google_opened: Option<Instant>,
-    /// A Google chat that couldn't be read and already fell back to the page once.
-    google_unreadable: Option<String>,
     /// A note under the Google chat's message box (a text that couldn't be sent).
     google_notice: Option<String>,
     /// A text handed to the page that hasn't been confirmed yet, and when.
@@ -238,6 +238,9 @@ impl DeskApp {
             None if screenshot.is_some() => theme::SYSTEM,
             None => theme::load(),
         };
+        // egui normally forwards the preference, but X11 maps SystemDefault to
+        // dark even when the resolved application palette is light.
+        ctx.options_mut(|o| o.sync_window_theme = false);
         theme::apply(ctx, theme_choice);
         let link_check = signal_link_check && screenshot.is_some() && !sample_chats;
         // Checks use a throwaway Signal folder (nothing is linked or sent there); the made-up
@@ -301,12 +304,12 @@ impl DeskApp {
             confirm_delete: None,
             open_sample_menu: sample_chats && !sample_google,
             theme: theme_choice,
+            frame_theme: None,
             web_theme_sent: None,
             qr: None,
             link_check,
             web_requested: false,
             google_opened: sample_google.then(Instant::now),
-            google_unreadable: None,
             google_notice: None,
             google_sending: None,
             google_fallback: None,
@@ -565,7 +568,6 @@ impl DeskApp {
                 self.fresh_shared();
                 self.page_list_shown = false;
                 self.web_requested = false;
-                self.google_unreadable = None;
                 self.view = View::Web;
                 self.notice("Google Messages was reset. Pair your phone again to see your texts.");
             }
@@ -1544,7 +1546,13 @@ impl DeskApp {
                 .show(ui, |ui| {
                     ui.add_space(6.0);
                     ui.spacing_mut().item_spacing.y = if self.compact { 3.0 } else { 7.0 };
-                    let waiting = if self.google_unreadable.as_deref() == Some(id) {
+                    // A slow WebKit load must never replace the native chat.
+                    let elapsed = self.google_opened.map(|t| t.elapsed()).unwrap_or_default();
+                    let timeout = Duration::from_secs(8);
+                    if !readable && elapsed < timeout {
+                        ui.ctx().request_repaint_after(timeout - elapsed);
+                    }
+                    let waiting = if elapsed >= timeout {
                         "This chat couldn't be read here. Use \"Open in Google's page\" above to see it."
                     } else {
                         "Loading…"
@@ -1772,13 +1780,24 @@ impl DeskApp {
                         (SettingsTab::About, "About"),
                     ] {
                         let active = target == tab;
-                        let color = if active { pal.accent } else { ui.visuals().text_color() };
-                        let text = egui::RichText::new(label).family(bold()).size(14.0).color(color);
-                        let mut button = egui::Button::new(text).frame_when_inactive(active).corner_radius(9);
-                        if active {
-                            button = button.fill(theme::selected_row(pal));
+                        let (fill, ink, border) = if active {
+                            (pal.sent, pal.sent_text, pal.sent)
+                        } else {
+                            (pal.field, ui.visuals().text_color(), ui.visuals().weak_text_color())
+                        };
+                        let text = egui::RichText::new(label).family(bold()).size(14.0).color(ink);
+                        let button = egui::Button::new(text)
+                            .selected(active)
+                            .fill(fill)
+                            .stroke(egui::Stroke::new(1.0, border))
+                            .corner_radius(egui::CornerRadius { nw: 9, ne: 9, sw: 2, se: 2 });
+                        let response = ui.add_sized([width, 36.0], button);
+                        if active || response.hovered() {
+                            let mut edge = response.rect;
+                            edge.min.y = edge.max.y - 3.0;
+                            ui.painter().rect_filled(edge, 1, pal.accent);
                         }
-                        if ui.add_sized([width, 36.0], button).clicked() && !active {
+                        if response.clicked() && !active {
                             tab = target;
                             self.settings_tab = Some(target);
                             self.confirm_reset = None;
@@ -2280,31 +2299,6 @@ impl eframe::App for DeskApp {
         {
             self.view = View::Web;
         }
-        // A chat the app can't read: show it on Google's own page instead of an empty screen.
-        if let View::GoogleChat(id) = &self.view {
-            let readable = self
-                .shared
-                .lock()
-                .unwrap()
-                .google_conv
-                .as_ref()
-                .is_some_and(|(c, _)| &c.id == id && c.found);
-            let waited = self.google_opened.is_some_and(|t| t.elapsed() > Duration::from_secs(8));
-            let gave_up = self.google_unreadable.as_deref() == Some(id.as_str());
-            if readable {
-                if gave_up {
-                    self.google_unreadable = None;
-                }
-            } else if waited && !gave_up && !self.sample_google {
-                // Only once per chat: coming back from the page shows a note instead.
-                self.google_unreadable = Some(id.clone());
-                self.show_web();
-                self.notice("This chat couldn't be read here, so Google's page is showing it.".to_owned());
-            } else if !gave_up && !self.sample_google {
-                ctx.request_repaint_after(Duration::from_millis(500));
-            }
-        }
-
         // A linked Signal that was being set up: back to the chats.
         if self.view == View::SignalSetup && self.signal.lock().link == Link::Ready && self.qr.is_some() {
             self.qr = None;
@@ -2378,6 +2372,8 @@ impl eframe::App for DeskApp {
                     // Take the keyboard away from the page before it leaves.
                     let _ = wv.focus_parent();
                 }
+                #[cfg(target_os = "linux")]
+                wv.set_background(mode == 2);
                 let _ = wv.set_visible(mode != 0);
                 if mode == 1 && self.screenshot.is_none() {
                     let _ = wv.focus();
@@ -2407,6 +2403,13 @@ impl eframe::App for DeskApp {
         }
 
         self.sync_page_list();
+        let dark = self.palette(&ctx).dark;
+        let state = (dark, ctx.input(|i| i.focused), ctx.system_theme());
+        if self.frame_theme != Some(state) {
+            let theme = if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+            self.frame_theme = Some(state);
+        }
         self.sync_web_theme(&ctx);
         self.update_title(&ctx);
         self.handle_screenshot(&ctx, frame);

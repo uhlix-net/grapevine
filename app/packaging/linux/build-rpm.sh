@@ -30,6 +30,7 @@ echo "== [$VARIANT] building grapevine $VERSION"
 export CARGO_TARGET_DIR="/target/$VARIANT"
 export PROTOC=/work/packaging/linux/protoc
 export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo test --locked --release --manifest-path "$MANIFEST"
 cargo build --locked --release --manifest-path "$MANIFEST"
 BIN="$CARGO_TARGET_DIR/release/grapevine"
 

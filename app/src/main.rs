@@ -307,7 +307,10 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   // Never send a caption by itself or include an attachment left in a page draft.
   // Scope a preview to Google's composer. A decorative icon, a quote or
   // a link thumbnail is not evidence that an attachment is ready to send.
+  // Messages wraps the thumbnail in a button. Detect the attachment item
+  // itself, including while uploading, but never count an empty carousel.
   const photoDraft = root => [...root.querySelectorAll(
+    'mws-attachments-list mws-attachment-item, mws-attachments-list [data-e2e-attachment-remove-button], ' +
     'mws-attachment-preview, mws-attachment-chip, mws-image-preview, mws-media-preview, ' +
     'mws-attachment, mws-media-attachment, [data-e2e-attachment-preview], [data-e2e-attachment]:not(button), ' +
     '[class*="attachment-preview"], [class*="media-preview"], img[src^="blob:"], img[src^="data:image/"], ' +
@@ -366,7 +369,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         await sleep(100);
       }
       root = current();
-      if (!root || !photoDraft(root)) return post(false, 'Google did not show an attachment. Check Google’s page before retrying.');
+      if (!root || !photoDraft(root)) return post(false, 'No attachment detected. Open Google’s page to check the draft before retrying.');
       box = composeBox();
       if (draftText(box)) return post(false, checkPage);
       if (caption) {
@@ -385,7 +388,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         const button = root.querySelector('mws-message-send-button button, button[data-e2e-send-text-button]') ||
           findSendButtons(box).find(b => root.contains(b));
         if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
-            root.querySelector('[aria-busy="true"], [role=progressbar]') || draftText(box) !== normText(caption)) continue;
+            root.querySelector('[aria-busy="true"], [role=progressbar], mws-attachment-item .thumbnail-progress-spinner, ' +
+              'mws-attachment-item .file-progress-spinner') || draftText(box) !== normText(caption)) continue;
         button.click();
         for (let j = 0; j < 60 && current(); j++) {
           await sleep(100);

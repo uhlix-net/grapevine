@@ -1,6 +1,6 @@
 Name:           grapevine
 Version:        %{app_version}
-Release:        12%{?dist}
+Release:        13%{?dist}
 Summary:        Combined desktop inbox for Google Messages and Signal
 License:        AGPL-3.0-only
 Requires:       /usr/bin/secret-tool, fontconfig, dejavu-sans-fonts, libxkbcommon-x11, libXcursor, libXi, libXrandr, libGL.so.1()(64bit), libEGL.so.1()(64bit)
@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Fri Dec 25 2026 Grapevine builder - 0.4.0-13
+- Recognize Google Messages attachment carousel items and wait for uploads.
+
 * Fri Dec 25 2026 Grapevine builder - 0.4.0-12
 - Improve Google Messages attachment handling and native composer focus.
 

@@ -44,6 +44,7 @@ qrcode = { version = "0.14", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]
+tempfile = "3.27"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # Real typing into Google's page through WebView2's DevTools protocol (the same versions wry uses).
 webview2-com = "0.39"

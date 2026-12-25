@@ -2137,6 +2137,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
  "url",
  "webkit2gtk",

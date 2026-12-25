@@ -216,14 +216,18 @@ fn click_send(flow: Rc<Flow>) {
 
 fn mouse(flow: Rc<Flow>, x: f64, y: f64, label: String) {
     let core = flow.core.clone();
+    mouse_click(&core, x, y, move || wait_sent(flow, 4000, true, label));
+}
+
+fn mouse_click(core: &ICoreWebView2, x: f64, y: f64, done: impl FnOnce() + 'static) {
     let moved = json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 });
     let pressed = json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 });
     let released = json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 });
     let c2 = core.clone();
-    call(&core, "Input.dispatchMouseEvent", moved, move |_| {
+    call(core, "Input.dispatchMouseEvent", moved, move |_| {
         let c3 = c2.clone();
         call(&c2, "Input.dispatchMouseEvent", pressed, move |_| {
-            call(&c3, "Input.dispatchMouseEvent", released, move |_| wait_sent(flow, 4000, true, label));
+            call(&c3, "Input.dispatchMouseEvent", released, move |_| done());
         });
     });
 }
@@ -276,9 +280,7 @@ pub fn google_photo(
             let Some(object) = node["objectId"].as_str().filter(|_| node["subtype"] == "node") else {
                 // Some versions of Messages only provide a paste listener.
                 let script = image.google_script(&id, &caption, None, token);
-                return eval(&core, script, move |r| {
-                    if r.is_err() { fail("Google’s page could not accept the pasted image.".into()); }
-                });
+                return send_photo_draft(core, script, token, None, fail);
             };
             let file = tempfile::Builder::new().prefix("grapevine-").suffix(".png").tempfile();
             let Ok(mut file) = file else { return fail("Could not prepare the image for Google.".into()) };
@@ -296,11 +298,40 @@ pub fn google_photo(
                     return fail("Google could not attach the PNG. Check the draft in Google’s page.".into());
                 }
                 // Never repeat the upload or send a caption by itself.
-                let js = helper("__smsDeskPhoto", &[json!(id), json!(caption), Value::Null, Value::Null, json!(token)]);
-                eval(&c, js, move |r| {
-                    drop(path);
-                    if r.is_err() { fail("Send unconfirmed. Check Google’s page before retrying.".into()); }
-                });
+                let js = helper("__smsDeskPhoto", &[json!(id), json!(caption), Value::Null, Value::Null, json!(token), json!(true)]);
+                send_photo_draft(c, js, token, Some(path), fail);
+            });
+        });
+    });
+}
+
+/// The Google Send control ignores JavaScript clicks. Use one browser click
+/// after the page verifies the chat, attachment, caption and target. Never
+/// retry a click when the result is uncertain.
+fn send_photo_draft(
+    core: ICoreWebView2,
+    script: String,
+    token: u64,
+    file: Option<tempfile::TempPath>,
+    fail: impl FnOnce(String) + 'static,
+) {
+    let c = core.clone();
+    eval(&core, script, move |result| {
+        let Ok(answer) = result else { return fail("Could not prepare the Google image draft.".into()) };
+        // Preparation errors are reported directly by the page over IPC.
+        if answer.is_empty() { return; }
+        let point = answer.strip_prefix("at:").and_then(|p| p.split_once(','))
+            .and_then(|(x, y)| Some((x.parse::<u32>().ok()?, y.parse::<u32>().ok()?)));
+        let Some((x, y)) = point else { return fail("Google’s image Send button was unavailable.".into()) };
+        let result_core = c.clone();
+        mouse_click(&c, x.into(), y.into(), move || {
+            eval(&result_core, helper("__smsDeskPhotoResult", &[json!(token)]), move |r| {
+                drop(file);
+                match r.as_deref() {
+                    Ok("sent") => {}
+                    Ok("missed") => fail("The Send button moved. Check the draft in Google’s page.".into()),
+                    _ => fail("Send unconfirmed. Check the conversation before retrying.".into()),
+                }
             });
         });
     });

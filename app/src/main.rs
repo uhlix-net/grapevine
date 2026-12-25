@@ -338,7 +338,32 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         hasPhotoDraft(box) || draftText(box)) return null;
     return photoPicker(root) || null;
   };
-  window.__smsDeskPhoto = async (id, caption, data, reply, token) => {
+  const photoBusy = root => root.querySelector('[aria-busy="true"], [role=progressbar], ' +
+    'mws-attachment-item .thumbnail-progress-spinner, mws-attachment-item .file-progress-spinner');
+  // Inline and floating Send buttons can coexist. Only use a visible button
+  // whose centre actually hits it, never the attachment or a covering dialog.
+  const photoTarget = root => {
+    for (const button of root.querySelectorAll('button[data-e2e-send-text-button], mws-message-send-button button')) {
+      if (button.disabled || button.closest('[hidden], [aria-hidden="true"], [aria-disabled="true"]')) continue;
+      const r = button.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const x = Math.floor(r.left + r.width / 2), y = Math.floor(r.top + r.height / 2);
+      if (button.contains(document.elementFromPoint(x, y))) return {button, x, y};
+    }
+    return null;
+  };
+  let pendingPhoto = null;
+  window.__smsDeskPhotoResult = async token => {
+    const pending = pendingPhoto;
+    if (!pending || pending.token !== token) return 'missing';
+    pendingPhoto = null;
+    pending.cancel();
+    if (!pending.clicked) return 'missed';
+    const result = await pending.confirm();
+    if (result === 'sent') window.ipc.postMessage('photo|' + token + '|ok|');
+    return result;
+  };
+  window.__smsDeskPhoto = async (id, caption, data, reply, token, nativeClick = false) => {
     const post = (ok, why = '') => window.ipc.postMessage('photo|' + token + '|' + (ok ? 'ok' : 'fail') + '|' + why);
     const checkPage = "Check the draft in Google's page before retrying.";
     try {
@@ -385,16 +410,44 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         root = current();
         if (!root || !photoDraft(root)) return post(false, checkPage);
         box = composeBox();
-        const button = root.querySelector('mws-message-send-button button, button[data-e2e-send-text-button]') ||
-          findSendButtons(box).find(b => root.contains(b));
-        if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
-            root.querySelector('[aria-busy="true"], [role=progressbar], mws-attachment-item .thumbnail-progress-spinner, ' +
-              'mws-attachment-item .file-progress-spinner') || draftText(box) !== normText(caption)) continue;
-        button.click();
-        for (let j = 0; j < 60 && current(); j++) {
-          await sleep(100);
-          if (current() && !photoDraft(current()) && !draftText(composeBox())) return post(true);
+        if (photoBusy(root) || draftText(box) !== normText(caption)) continue;
+        const confirm = async () => {
+          for (let j = 0; j < 100 && current(); j++) {
+            await sleep(100);
+            const draft = current();
+            if (draft && !photoDraft(draft) && !draftText(composeBox())) return 'sent';
+          }
+          return 'unconfirmed';
+        };
+        const target = photoTarget(root);
+        if (nativeClick) {
+          if (!target) continue;
+          const {button, x, y} = target;
+          const attachment = photoDraft(root);
+          // Validate again at the actual click in case the page changed
+          // between returning the coordinates and WebView2 dispatching input.
+          const guard = event => {
+            if (!event.isTrusted) return;
+            if (current() !== root || !button.contains(event.target) || photoDraft(root) !== attachment ||
+                photoBusy(root) || draftText(composeBox()) !== normText(caption)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            } else {
+              pending.clicked = true;
+            }
+            pending.cancel();
+          };
+          const pending = {token, confirm, clicked:false, cancel:() => window.removeEventListener('click', guard, true)};
+          if (pendingPhoto) pendingPhoto.cancel();
+          pendingPhoto = pending;
+          window.addEventListener('click', guard, true);
+          setTimeout(pending.cancel, 2000);
+          return 'at:' + x + ',' + y;
         }
+        const button = target?.button || findSendButtons(box).find(b => root.contains(b));
+        if (!button) continue;
+        button.click();
+        if (await confirm() === 'sent') return post(true);
         return post(false, 'Send unconfirmed. Check the conversation before retrying.');
       }
       post(false, checkPage);

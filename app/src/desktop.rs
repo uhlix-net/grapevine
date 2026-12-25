@@ -1530,7 +1530,7 @@ impl DeskApp {
                 if let Some(draft) = &mut self.image_draft {
                     self.photo_token += 1;
                     draft.sending = Some((self.photo_token, Instant::now()));
-                    ui.ctx().request_repaint_after(Duration::from_secs(35));
+                    ui.ctx().request_repaint_after(Duration::from_secs(45));
                 } else {
                     self.compose.clear();
                 }
@@ -2610,7 +2610,7 @@ impl eframe::App for DeskApp {
                     if let Some(d) = &mut self.image_draft { d.sending = None; }
                 }
                 self.focus_compose = true;
-            } else if google && at.elapsed() > Duration::from_secs(35) {
+            } else if google && at.elapsed() > Duration::from_secs(45) {
                 self.google_notice = Some("Send unconfirmed. Check Google's page before retrying.".into());
                 if let Some(d) = &mut self.image_draft { d.sending = None; }
             }

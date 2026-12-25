@@ -98,6 +98,85 @@ async function check() {
         await page.evaluate(() => window.__smsDeskPhoto("abc", "native", null, null, 7));
         assert.deepEqual(await page.evaluate(() => [results.at(-1), clicks]),
             ["photo|7|ok|", ["", caption, "via input", "native"]]);
+        // A contenteditable composer has a bubbling paste handler on its
+        // parent. The preview is a button in an attachment carousel.
+        await page.evaluate(() => {
+            root.replaceChildren();
+            const list = document.createElement("mws-attachments-list");
+            const carousel = document.createElement("mws-horizontal-carousel");
+            list.append(carousel);
+            const editor = document.createElement("mws-autosize-textarea");
+            window.box = document.createElement("div");
+            box.contentEditable = "true";
+            box.setAttribute("role", "textbox");
+            box.setAttribute("data-e2e-message-input-box", "");
+            editor.append(box);
+            const control = document.createElement("mws-message-send-button");
+            const button = document.createElement("button");
+            button.setAttribute("data-e2e-send-text-button", "");
+            button.textContent = "Send";
+            control.append(button);
+            root.append(list, editor, control);
+            window.pastes = 0;
+            window.early = false;
+            root.parentElement.addEventListener("paste", event => {
+                const file = event.clipboardData.items[0]?.getAsFile();
+                if (file?.type !== "image/png") return;
+                event.preventDefault();
+                pastes++;
+                const item = document.createElement("mws-attachment-item");
+                const thumb = document.createElement("button");
+                thumb.className = "thumbnail-button";
+                const image = document.createElement("img");
+                image.src = URL.createObjectURL(file);
+                thumb.append(image);
+                const remove = document.createElement("button");
+                remove.setAttribute("data-e2e-attachment-remove-button", "");
+                const spinner = document.createElement("div");
+                spinner.className = "thumbnail-progress-spinner";
+                item.append(thumb, remove, spinner);
+                carousel.append(item);
+                setTimeout(() => spinner.remove(), 450);
+            });
+            const hidden = control.cloneNode(true);
+            hidden.style.display = "none";
+            control.before(hidden);
+            hidden.querySelector("button").onclick = () => clicks.push("hidden");
+            window.trusted = 0;
+            button.onclick = event => {
+                if (!event.isTrusted) return;
+                trusted++;
+                if (carousel.querySelector(".thumbnail-progress-spinner") || !carousel.firstChild) early = true;
+                clicks.push(box.innerText);
+                box.replaceChildren();
+                carousel.replaceChildren();
+            };
+        });
+        const prepare = (text, token) => page.evaluate(args => window.__smsDeskPhoto(...args),
+            ["abc", text, png, null, token, true]);
+        const click = async at => {
+            assert.match(at, /^at:\d+,\d+$/);
+            const [x, y] = at.slice(3).split(",").map(Number);
+            for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+                await session.send("Input.dispatchMouseEvent", {
+                    type, x, y, button: type === "mouseMoved" ? "none" : "left",
+                    buttons: type === "mousePressed" ? 1 : 0, clickCount: type === "mouseMoved" ? 0 : 1,
+                });
+            }
+        };
+        const finish = token => page.evaluate(t => window.__smsDeskPhotoResult(t), token);
+        for (const [text, token] of [["", 8], ["carousel", 9]]) {
+            await click(await prepare(text, token));
+            assert.equal(await finish(token), "sent");
+            assert.equal(await finish(token), "missing");
+        }
+        assert.deepEqual(await page.evaluate(() => [results.at(-1), clicks, early, pastes, trusted]),
+            ["photo|9|ok|", ["", caption, "via input", "native", "", "carousel"], false, 2, 2]);
+        const at = await prepare("", 10);
+        await page.evaluate(() => window.history.pushState({}, "", "/web/conversations/other"));
+        await click(at);
+        assert.equal(await finish(10), "missed");
+        assert.equal(await page.evaluate(() => trusted), 2);
         console.log("Google photo paste and trusted file selection checks passed.");
     } finally {
         await browser.close();

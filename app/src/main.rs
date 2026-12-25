@@ -28,7 +28,7 @@ const OLD_APP_NAME: &str = "SMS Desk";
 pub const HOME_URL: &str = "https://messages.google.com/web/";
 pub const ZOOM_STEPS: [f64; 9] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75];
 
-/// Runs inside every page the app shows. Reports "status|<1 or 0>|<address>" whenever
+/// Runs inside every page the app shows. Reports "status|<2 inbox, 1 provisional, 0 signed out>|<address>" whenever
 /// the conversation list appears or disappears, and "chats|<records>" with the conversations
 /// the page lists (id, name, last message, time, unread), checking on page changes and every
 /// 2 seconds. `window.__smsDeskHideList(true)` moves the page's own list out of view while
@@ -538,7 +538,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
          !document.querySelector('mws-qr-code, mw-qr-code, [data-e2e-qr-code]'));
       // Sign-in and pairing screens have no list to hide.
       if (!listShown && !onList) settle();
-      const msg = 'status|' + ((listShown || onList) ? '1' : '0') + '|' + location.href;
+      const msg = 'status|' + (listShown ? '2' : onList ? '1' : '0') + '|' + location.href;
       if (msg !== last && window.ipc) { last = msg; window.ipc.postMessage(msg); }
       const chats = readChats();
       if (chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }

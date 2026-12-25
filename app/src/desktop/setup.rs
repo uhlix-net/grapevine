@@ -1,10 +1,12 @@
-//! First-run setup uses the same service switches and pairing views as Settings.
+//! Get Started uses the same service switches and pairing views as Settings.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Setup {
+    Checking,
     Choose,
-    Pairing(Source),
+    Later,
+    Pairing { source: Source, was_on: bool },
     Connected(Source),
 }
 
@@ -17,20 +19,65 @@ fn google_ready(url: &str, has_chats: bool) -> bool {
     })
 }
 
+const STARTUP_WAIT: Duration = Duration::from_secs(4);
+
+fn startup_stage(google: Option<bool>, signal: &Link, elapsed: Duration) -> Option<Setup> {
+    if google == Some(true) || *signal == Link::Ready {
+        return None;
+    }
+    if elapsed < STARTUP_WAIT && (google.is_none() || *signal == Link::Starting) {
+        return Some(Setup::Checking);
+    }
+    Some(Setup::Choose)
+}
+
 impl DeskApp {
+    // None means still loading. An enabled service or a saved preference alone
+    // does not establish that this computer has ever been paired.
+    fn google_pairing(&self) -> Option<bool> {
+        if !self.is_on(Source::Messages) || self.webview_error.is_some() {
+            return Some(false);
+        }
+        let s = self.shared.lock().unwrap();
+        if google_ready(&s.url, s.inbox_present || !s.google_chats.is_empty()) {
+            Some(true)
+        } else if s.loaded_once && !s.loading && !s.connected && !crate::page_looks_connected(&s.url) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn check_setup(&mut self) {
-        let Some(Setup::Pairing(source)) = self.setup else { return };
-        let ready = match source {
-            Source::Messages => {
-                let s = self.shared.lock().unwrap();
-                google_ready(&s.url, !s.google_chats.is_empty())
+        let Some(stage) = self.setup else { return };
+        let google = self.google_pairing();
+        let signal = self.signal.lock().link.clone();
+        match stage {
+            Setup::Checking => {
+                let elapsed = self.started.elapsed();
+                self.setup = startup_stage(google, &signal, elapsed);
+                if self.setup == Some(Setup::Checking) {
+                    self.ctx.request_repaint_after(STARTUP_WAIT.saturating_sub(elapsed));
+                }
             }
-            Source::Signal => self.signal.lock().link == Link::Ready,
-        };
-        if ready {
-            self.qr = None;
-            self.go_home();
-            self.setup = Some(Setup::Connected(source));
+            Setup::Choose | Setup::Later => {
+                // A slow connection may finish after the bounded startup check.
+                if google == Some(true) || signal == Link::Ready || self.view != View::Home {
+                    self.setup = None;
+                }
+            }
+            Setup::Pairing { source, .. } => {
+                let ready = match source {
+                    Source::Messages => google == Some(true),
+                    Source::Signal => signal == Link::Ready,
+                };
+                if ready {
+                    self.qr = None;
+                    self.go_home();
+                    self.setup = Some(Setup::Connected(source));
+                }
+            }
+            Setup::Connected(_) => {}
         }
     }
 
@@ -57,7 +104,7 @@ impl DeskApp {
                         done = primary_button(ui, pal, true, "Go to chats").clicked();
                         return;
                     }
-                    ui.label(egui::RichText::new("Welcome to Grapevine").family(bold()).size(23.0));
+                    ui.label(egui::RichText::new("Get started with Grapevine").family(bold()).size(23.0));
                     ui.add_space(4.0);
                     ui.label("No chats are set up yet. Choose a messaging app to connect.");
                     ui.add_space(14.0);
@@ -78,18 +125,19 @@ impl DeskApp {
                 });
             });
         if let Some(source) = choice {
+            let was_on = self.is_on(source);
             self.set_protocol(source, true);
-            self.setup = Some(Setup::Pairing(source));
+            self.setup = Some(Setup::Pairing { source, was_on });
             match source {
                 Source::Messages => self.show_web(),
                 Source::Signal => self.view = View::SignalSetup,
             }
         } else if done || modal.should_close() {
-            self.setup = None;
+            self.setup = (stage == Setup::Choose).then_some(Setup::Later);
         }
     }
 
-    pub(super) fn pairing_guide(&mut self, ui: &mut egui::Ui, source: Source) {
+    pub(super) fn pairing_guide(&mut self, ui: &mut egui::Ui, source: Source, was_on: bool) {
         let p = protocols::info(source);
         ui.add_space(22.0);
         ui.horizontal(|ui| {
@@ -118,9 +166,13 @@ impl DeskApp {
         ui.separator();
         ui.add_space(8.0);
         if ui.button("Back to messaging apps").clicked() {
-            // Only an initially disabled service can enter the guide. Turning it
-            // back off cancels an unfinished link without erasing saved data.
-            self.set_protocol(source, false);
+            // Restore the original switch. Cancel a pending QR request without
+            // forgetting data if Signal was already enabled before setup.
+            if was_on && source == Source::Signal
+                && matches!(self.signal.lock().link, Link::Requesting | Link::Scan(_)) {
+                self.stop_signal(false);
+            }
+            self.set_protocol(source, was_on);
             self.qr = None;
             self.go_home();
             self.setup = Some(Setup::Choose);
@@ -131,6 +183,27 @@ impl DeskApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpaired_profiles_get_the_chooser_on_every_start() {
+        for signal in [Link::Disabled, Link::NotLinked, Link::Failed("locked".into())] {
+            assert_eq!(startup_stage(Some(false), &signal, Duration::ZERO), Some(Setup::Choose));
+        }
+    }
+
+    #[test]
+    fn a_paired_service_needs_no_chat_history() {
+        assert_eq!(startup_stage(Some(true), &Link::Starting, Duration::ZERO), None);
+        assert_eq!(startup_stage(None, &Link::Ready, Duration::ZERO), None);
+        assert_eq!(startup_stage(Some(false), &Link::Ready, STARTUP_WAIT), None);
+    }
+
+    #[test]
+    fn loading_is_bounded() {
+        assert_eq!(startup_stage(None, &Link::NotLinked, Duration::ZERO), Some(Setup::Checking));
+        assert_eq!(startup_stage(Some(false), &Link::Starting, Duration::ZERO), Some(Setup::Checking));
+        assert_eq!(startup_stage(None, &Link::Starting, STARTUP_WAIT), Some(Setup::Choose));
+    }
 
     #[test]
     fn google_setup_waits_for_the_inbox() {

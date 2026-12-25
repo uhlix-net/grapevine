@@ -74,6 +74,7 @@ struct Shared {
     url: String,
     /// The page reports its conversation list is showing (signed in and paired).
     connected: bool,
+    inbox_present: bool,
     /// How many reports the page has sent (for the screenshot check's log).
     reports: u32,
     /// The conversations the page lists.
@@ -242,7 +243,7 @@ impl DeskApp {
         let enabled = if fresh {
             let off = Enabled::none();
             if screenshot.is_none() {
-                // Persist "Set up later" even when the window is closed immediately.
+                // Start only the service the user selects on a new profile.
                 let _ = std::fs::create_dir_all(crate::app_folder());
                 off.save_to(&protocols::settings_file());
             }
@@ -278,7 +279,14 @@ impl DeskApp {
         };
         let shared =
             Arc::new(Mutex::new(Shared { loading: true, load_started: Some(Instant::now()), ..Default::default() }));
-        let mut view = if enabled.is_on(Source::Messages) { View::Web } else { View::Home };
+        let setup = if fresh {
+            Some(Setup::Choose)
+        } else if screenshot.is_none() && !sample_chats && settings_tab.is_none() && start_url == crate::HOME_URL {
+            Some(Setup::Checking)
+        } else {
+            None
+        };
+        let mut view = if setup.is_none() && enabled.is_on(Source::Messages) { View::Web } else { View::Home };
         // Checks never go online for previews.
         let previews = Previews::new(ctx, screenshot.is_some());
         let mut compose = String::new();
@@ -336,7 +344,7 @@ impl DeskApp {
             google_fallback: None,
             sample_google,
             enabled,
-            setup: fresh.then_some(Setup::Choose),
+            setup,
             settings_tab,
             confirm_reset: None,
             signal_stopping: None,
@@ -379,7 +387,8 @@ impl DeskApp {
             if let Some(rest) = body.strip_prefix("status|") {
                 let (flag, url) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
-                    s.connected = flag == "1";
+                    s.inbox_present = flag == "2";
+                    s.connected = s.inbox_present || flag == "1";
                     s.reports += 1;
                     s.loading = false;
                     s.loaded_once = true;
@@ -430,6 +439,7 @@ impl DeskApp {
                 match event {
                     PageLoadEvent::Started => {
                         s.loading = true;
+                        s.inbox_present = false;
                         // A fresh page: keep it out of sight until its list is hidden again.
                         s.list_ready = false;
                         s.load_started = Some(Instant::now());
@@ -1210,7 +1220,7 @@ impl DeskApp {
                     self.settings_tab = Some(SettingsTab::MessagingApps);
                 }
             }
-            if !messages_connected && self.webview_error.is_none() && self.is_on(Source::Messages) {
+            if self.setup != Some(Setup::Later) && !messages_connected && self.webview_error.is_none() && self.is_on(Source::Messages) {
                 hint(ui, "Sign in to Google Messages on the right and your texts appear here.");
             }
             match link {
@@ -1775,8 +1785,8 @@ impl DeskApp {
             draw_logo(ui, 56.0);
             ui.add_space(16.0);
             let on: Vec<&str> = protocols::ALL.iter().filter(|p| self.is_on(p.source)).map(|p| p.name).collect();
-            if on.is_empty() {
-                ui.label(egui::RichText::new("No chat services are on").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
+            if on.is_empty() || self.setup == Some(Setup::Later) {
+                ui.label(egui::RichText::new("No chats are set up yet").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Connect a messaging app to see your chats here.").weak());
                 ui.add_space(18.0);
@@ -2358,6 +2368,8 @@ impl eframe::App for DeskApp {
             self.view = View::Home;
         }
         if matches!(self.view, View::Home | View::GoogleChat(_))
+            && self.setup.is_none()
+            && (self.view != View::Home || self.signal.lock().link != Link::Ready)
             && !connected
             && loaded_once
             && !loading
@@ -2381,11 +2393,11 @@ impl eframe::App for DeskApp {
             .size_range(302.0..=540.0_f32.min(ui.available_width() * 0.45))
             .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ui, |ui| {
-                if self.setup == Some(Setup::Choose) {
+                if matches!(self.setup, Some(Setup::Checking | Setup::Choose)) {
                     return;
                 }
-                if let Some(Setup::Pairing(source)) = self.setup {
-                    self.pairing_guide(ui, source);
+                if let Some(Setup::Pairing { source, was_on }) = self.setup {
+                    self.pairing_guide(ui, source, was_on);
                     return;
                 }
                 egui::Panel::bottom("sidebar-footer")
@@ -2429,7 +2441,7 @@ impl eframe::App for DeskApp {
         // that would cover the Settings dialog, so it steps aside while that's open.)
         let mode: u8 = match self.view {
             View::Web if self.page_ready(&ctx) && self.settings_tab.is_none()
-                && !matches!(self.setup, Some(Setup::Connected(_))) => 1,
+                && !matches!(self.setup, Some(Setup::Checking | Setup::Choose | Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
             _ => 0,
         };
@@ -2472,7 +2484,10 @@ impl eframe::App for DeskApp {
             View::SignalChat(key) => self.signal_chat(ui, &key),
             View::SignalSetup => self.signal_setup(ui),
             View::GoogleChat(id) => self.google_chat(ui, &id),
-            View::Home if self.setup.is_some() => {}
+            View::Home if self.setup == Some(Setup::Checking) => {
+                ui.centered_and_justified(|ui| ui.label("Checking messaging connections…"));
+            }
+            View::Home if matches!(self.setup, Some(Setup::Choose | Setup::Connected(_))) => {}
             View::Home => self.home(ui),
         });
         self.setup_dialog(&ctx);

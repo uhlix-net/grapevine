@@ -586,6 +586,7 @@ pub struct Args {
     pub start_url: String,
     /// `--sample-chats`: fill the chat list with made-up rows (for checking the layout).
     pub sample_chats: bool,
+    pub show_setup: bool,
     /// `--signal-link-check` (with `--screenshot` only): ask Signal for a linking code in the
     /// throwaway check folder and capture the code screen, proving the connection works.
     pub signal_link_check: bool,
@@ -719,6 +720,7 @@ fn main() {
         start_url: arg_after(&args, "--url")
             .filter(|u| u.starts_with("https://messages.google.com/"))
             .unwrap_or_else(|| HOME_URL.to_owned()),
+        show_setup: args.iter().any(|a| a == "--show-setup"),
         sample_chats: args.iter().any(|a| a == "--sample-chats"),
         signal_link_check: args.iter().any(|a| a == "--signal-link-check"),
         theme: arg_after(&args, "--theme"),

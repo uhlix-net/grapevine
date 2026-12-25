@@ -1,5 +1,7 @@
 //! Shared native desktop UI for Google Messages and Signal.
 
+mod setup;
+use setup::Setup;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -204,6 +206,7 @@ struct DeskApp {
     sample_google: bool,
     /// Which chat services are turned on (Settings).
     enabled: Enabled,
+    setup: Option<Setup>,
     settings_tab: Option<SettingsTab>,
     /// A service whose "Start over" is waiting to be confirmed.
     confirm_reset: Option<Source>,
@@ -230,11 +233,25 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, settings_tab } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, settings_tab, show_setup } =
             args;
         let sample_google = sample_google && sample_chats;
-        // Checks run with every service on and never change the saved choice.
-        let enabled = if screenshot.is_some() { Enabled::default() } else { Enabled::load_from(&protocols::settings_file()) };
+        // Inspect the profile before a service creates files. Screenshot checks never change it.
+        let fresh = !sample_chats && settings_tab.is_none() && start_url == crate::HOME_URL
+            && if screenshot.is_some() { show_setup && !signal_link_check } else { protocols::first_run(&crate::app_folder()) };
+        let enabled = if fresh {
+            let off = Enabled::none();
+            if screenshot.is_none() {
+                // Persist "Set up later" even when the window is closed immediately.
+                let _ = std::fs::create_dir_all(crate::app_folder());
+                off.save_to(&protocols::settings_file());
+            }
+            off
+        } else if screenshot.is_some() {
+            Enabled::default()
+        } else {
+            Enabled::load_from(&protocols::settings_file())
+        };
         // Checks use the theme they're given (or System) and never change the saved choice.
         let theme_choice = match theme_arg.as_deref().and_then(theme::index_of) {
             Some(i) => i,
@@ -319,6 +336,7 @@ impl DeskApp {
             google_fallback: None,
             sample_google,
             enabled,
+            setup: fresh.then_some(Setup::Choose),
             settings_tab,
             confirm_reset: None,
             signal_stopping: None,
@@ -601,6 +619,7 @@ impl DeskApp {
             let _ = wv.focus_parent();
         }
         self.web_mode = 0;
+        self.webview_error = None;
         self.last_bounds = None;
         self.hide_sent = None;
         self.web_theme_sent = None;
@@ -962,7 +981,7 @@ impl DeskApp {
 
     // The embedded browser is the only view where page controls are relevant.
     fn web_toolbar(&mut self, ui: &mut egui::Ui) {
-        let connected = self.messages_connected();
+        let connected = self.setup.is_none() && self.messages_connected();
         ui.horizontal_centered(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ghost = |s: &str| egui::Button::new(egui::RichText::new(s).size(13.0)).frame(false);
@@ -1759,10 +1778,10 @@ impl DeskApp {
             if on.is_empty() {
                 ui.label(egui::RichText::new("No chat services are on").family(bold()).size(22.0).color(ui.visuals().strong_text_color()));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Turn one on in Settings to see its chats here.").weak());
+                ui.label(egui::RichText::new("Connect a messaging app to see your chats here.").weak());
                 ui.add_space(18.0);
-                if primary_button(ui, pal, true, "⚙  Open Settings").clicked() {
-                    self.settings_tab = Some(SettingsTab::MessagingApps);
+                if primary_button(ui, pal, true, "Set up chats").clicked() {
+                    self.setup = Some(Setup::Choose);
                 }
                 return;
             }
@@ -1997,8 +2016,14 @@ impl DeskApp {
                     ui.label("This computer becomes a linked device of the Signal app on your phone,");
                     ui.label("the same way Signal Desktop works. Messages stay end-to-end encrypted.");
                     ui.add_space(14.0);
-                    if ui.add(egui::Button::new("Show the linking code").min_size(egui::vec2(200.0, 34.0))).clicked() {
-                        self.signal.send(Command::Link);
+                    let restart = matches!(link, Link::Failed(_)) && self.signal.finished();
+                    let label = if restart { "Retry Signal setup" } else { "Show the linking code" };
+                    if ui.add(egui::Button::new(label).min_size(egui::vec2(200.0, 34.0))).clicked() {
+                        if restart {
+                            self.start_signal();
+                        } else {
+                            self.signal.send(Command::Link);
+                        }
                     }
                     if let Link::Failed(e) = &link {
                         ui.add_space(12.0);
@@ -2013,9 +2038,11 @@ impl DeskApp {
                 Link::Scan(url) => {
                     ui.heading("Scan this code with your phone");
                     ui.add_space(8.0);
-                    ui.label("1. Open Signal on your phone.");
-                    ui.label("2. Go to Settings, then Linked devices.");
-                    ui.label("3. Tap Link new device and point the camera at this code.");
+                    if self.setup.is_none() {
+                        ui.label("1. Open Signal on your phone.");
+                        ui.label("2. Go to Settings, then Linked devices.");
+                        ui.label("3. Tap Link new device and point the camera at this code.");
+                    }
                     ui.add_space(12.0);
                     if let Some(tex) = self.qr_texture(ui.ctx(), url) {
                         let side = ui.available_height().clamp(160.0, 300.0);
@@ -2339,6 +2366,7 @@ impl eframe::App for DeskApp {
         {
             self.view = View::Web;
         }
+        self.check_setup();
         // A linked Signal that was being set up: back to the chats.
         if self.view == View::SignalSetup && self.signal.lock().link == Link::Ready && self.qr.is_some() {
             self.qr = None;
@@ -2353,6 +2381,13 @@ impl eframe::App for DeskApp {
             .size_range(302.0..=540.0_f32.min(ui.available_width() * 0.45))
             .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ui, |ui| {
+                if self.setup == Some(Setup::Choose) {
+                    return;
+                }
+                if let Some(Setup::Pairing(source)) = self.setup {
+                    self.pairing_guide(ui, source);
+                    return;
+                }
                 egui::Panel::bottom("sidebar-footer")
                     .resizable(false)
                     .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(0, 12)))
@@ -2393,7 +2428,8 @@ impl eframe::App for DeskApp {
         // Google chat drawn by the app, and hidden otherwise. (The page is a window of its own
         // that would cover the Settings dialog, so it steps aside while that's open.)
         let mode: u8 = match self.view {
-            View::Web if self.page_ready(&ctx) && self.settings_tab.is_none() => 1,
+            View::Web if self.page_ready(&ctx) && self.settings_tab.is_none()
+                && !matches!(self.setup, Some(Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
             _ => 0,
         };
@@ -2436,8 +2472,10 @@ impl eframe::App for DeskApp {
             View::SignalChat(key) => self.signal_chat(ui, &key),
             View::SignalSetup => self.signal_setup(ui),
             View::GoogleChat(id) => self.google_chat(ui, &id),
+            View::Home if self.setup.is_some() => {}
             View::Home => self.home(ui),
         });
+        self.setup_dialog(&ctx);
         if let Some(tab) = self.settings_tab {
             self.settings_dialog(&ctx, tab);
         }

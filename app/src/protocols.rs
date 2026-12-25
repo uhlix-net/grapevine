@@ -74,6 +74,10 @@ pub struct Enabled {
 }
 
 impl Enabled {
+    pub fn none() -> Self {
+        Self { off: ALL.iter().map(|p| p.source).collect() }
+    }
+
     pub fn is_on(&self, source: Source) -> bool {
         !self.off.contains(&source)
     }
@@ -112,6 +116,15 @@ impl Enabled {
     }
 }
 
+/// Check before starting either service. An existing or migrated profile may
+/// be signed in even when its chat list is empty or the network is down.
+pub fn first_run(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Where the choice is kept.
 pub fn settings_file() -> std::path::PathBuf {
     crate::app_folder().join("protocols.txt")
@@ -120,6 +133,27 @@ pub fn settings_file() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_profiles_only() {
+        let dir = std::env::temp_dir().join(format!("gv-onboarding-{}", std::process::id()));
+        assert!(first_run(&dir));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(first_run(&dir));
+        let file = dir.join("protocols.txt");
+        let mut enabled = Enabled::none();
+        enabled.save_to(&file);
+        assert!(!first_run(&dir));
+        assert!(ALL.iter().all(|p| !Enabled::load_from(&file).is_on(p.source)));
+        enabled.set(Source::Signal, true);
+        enabled.save_to(&file);
+        let saved = Enabled::load_from(&file);
+        assert!(saved.is_on(Source::Signal) && !saved.is_on(Source::Messages));
+        std::fs::remove_file(file).unwrap();
+        std::fs::create_dir(dir.join("WebView2")).unwrap();
+        assert!(!first_run(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn choices_round_trip() {

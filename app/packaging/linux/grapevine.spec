@@ -1,6 +1,6 @@
 Name:           grapevine
 Version:        %{app_version}
-Release:        6%{?dist}
+Release:        7%{?dist}
 Summary:        Combined desktop inbox for Google Messages and Signal
 License:        AGPL-3.0-only
 Requires:       /usr/bin/secret-tool, fontconfig, dejavu-sans-fonts, libxkbcommon-x11, libXcursor, libXi, libXrandr, libGL.so.1()(64bit), libEGL.so.1()(64bit)
@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Fri Dec 25 2026 Grapevine builder - 0.4.0-7
+- Guide new users through messaging app selection and pairing.
+
 * Fri Dec 25 2026 Grapevine builder - 0.4.0-6
 - Install the approved grape and chat balloon icon.
 

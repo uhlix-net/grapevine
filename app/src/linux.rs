@@ -291,17 +291,21 @@ pub fn fonts(ctx: &egui::Context) {
 /// With NVIDIA's own graphics driver, WebKitGTK's newer way of handing pictures to the screen
 /// often leaves the page blank or white (common on gaming setups like Bazzite). Use its
 /// older, reliable path there, unless the person set this themselves.
-fn avoid_blank_page_on_nvidia() {
+fn configure_webkit_renderer() {
     let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists()
         || std::path::Path::new("/sys/module/nvidia_drm").exists();
-    if nvidia && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+    // On software X11 displays, importing a DMA-BUF after the native setup
+    // window has focus can raise GLXBadWindow when WebKit takes focus.
+    let software = !std::path::Path::new("/dev/dri").exists()
+        || std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    if (nvidia || software) && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // Set before GTK or WebKit start any threads.
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 }
 
 pub fn run(args: crate::Args) -> i32 {
-    avoid_blank_page_on_nvidia();
+    configure_webkit_renderer();
     std::env::set_var("GDK_BACKEND", "x11");
     std::env::set_var("GDK_SCALE", "1");
     glib::set_prgname(Some("grapevine"));

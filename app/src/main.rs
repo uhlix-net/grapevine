@@ -165,18 +165,37 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     return m && m[1] !== 'new' ? m[1] : '';
   };
   const keep = s => (s || '').replace(/[\x1e\x1f\r]/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  const msgList = () => document.querySelector('mws-messages-list') ||
-    document.querySelector('mws-conversation-container [role="log"]') || document.querySelector('[role="log"]');
+  const msgList = () => document.querySelector('mws-messages-list, mws-message-list') ||
+    document.querySelector('mws-conversation-container [role="log"], mws-conversation-container cdk-virtual-scroll-viewport') ||
+    document.querySelector('mws-message-wrapper')?.parentElement || document.querySelector('[role="log"]');
   const TIME = /\b(\d{1,2}:\d{2}\s?(?:[AaPp]\.?\s?[Mm]\.?)?)/;
   // Use only pixels already displayed by Messages. A cross-origin canvas can
   // refuse readback, in which case the normal Open in Messages link remains.
+  // Google can render an entire message as an image with an accessible emoji label.
+  const emojiLabel = el => {
+    const label = clean(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('data-emoji'));
+    return /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(label) && !/[a-z0-9 ]/i.test(label) ? label : '';
+  };
+  const messageText = (el, wrapper, quote) => {
+    const icons = [...(el || wrapper).querySelectorAll('img, [role="img"], [data-emoji], mws-emoji')]
+      .filter(i => !quote?.contains(i) && !i.closest('mws-avatar, mws-image-message-part, mws-image-part, [class*="reaction"], button') && emojiLabel(i));
+    if (!icons.length) return el ? keep(el.innerText || el.textContent || emojiLabel(el)) : '';
+    if (!el) return icons.map(emojiLabel).join('');
+    // Preserve surrounding text and line breaks without touching Google's live nodes.
+    const copy = el.cloneNode(true);
+    for (const i of copy.querySelectorAll('img, [role="img"], [data-emoji], mws-emoji')) {
+      if (emojiLabel(i)) i.replaceWith(emojiLabel(i));
+    }
+    for (const br of copy.querySelectorAll('br')) br.replaceWith('\n');
+    return keep(copy.textContent);
+  };
   const thumbs = new WeakMap();
   const photosOf = (w, quote) => {
     const result = [];
     const images = w.querySelectorAll('mws-image-message-part img, mws-image-part img, img[src^="blob:"], img[src^="data:image/"], img[src*="googleusercontent"]');
     for (const img of images) {
       if (result.length >= 8) break;
-      if ((quote && quote.contains(img)) || img.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part')) continue;
+      if (emojiLabel(img) || (quote && quote.contains(img)) || img.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part')) continue;
       if (!img.complete || !img.naturalWidth || !img.naturalHeight) continue;
       const src = img.currentSrc || img.src;
       let cached = thumbs.get(img);
@@ -214,7 +233,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   };
   const mediaOf = (w, quote) => {
     if ([...w.querySelectorAll('mws-image-message-part, mws-image-part, img[src^="blob:"], img[src*="googleusercontent"]')]
-        .some(e => !(quote && quote.contains(e)) && !e.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part'))) return 'Photo';
+        .some(e => !emojiLabel(e) && !(quote && quote.contains(e)) && !e.closest('mws-avatar, mws-contact-avatar, [class*="avatar"], mws-link-preview, mws-video-message-part, mws-sticker-message-part'))) return 'Photo';
     if (w.querySelector('mws-video-message-part, video')) return 'Video';
     if (w.querySelector('mws-audio-message-part, audio')) return 'Voice message';
     if (w.querySelector('mws-attachment-message-part, mws-file-message-part, [data-e2e-attachment]')) return 'Attachment';
@@ -250,7 +269,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const qEl = quoteEl(w);
       const textEl = [...w.querySelectorAll('.text-msg-content, .text-msg, mws-text-message-part, [data-e2e-text-message-content]')]
         .find(e => !qEl || !qEl.contains(e));
-      let text = textEl ? keep(textEl.innerText) : '';
+      let text = messageText(textEl, w, qEl);
       const quote = qEl ? clean(qEl.innerText).slice(0, 300) : '';
       const photos = remaining ? photosOf(w, qEl).slice(0, remaining) : [];
       remaining -= photos.length;
@@ -272,17 +291,45 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           if (m) { time = m[1]; break; }
         }
       }
-      if (!text && !media) text = keep(w.innerText);
+      if (!text && !media) {
+        const body = w.querySelector('mws-message-part-content');
+        text = keep(body?.innerText || w.innerText);
+        if (text === clean(time)) text = '';
+      }
       if (!text && !media) return;
       out.push(['m', outgoing ? '1' : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
     });
     return id + '|1|' + out.reverse().join('\x1e');
   };
+  // On navigation the virtual list may be mounted before it has measured its
+  // viewport. Prompt a layout and a history read even if no new SMS arrives.
+  let historyId = '', attempts = 0, retry = 0;
   const reportConv = () => {
     try {
       const c = readConv();
       if (c && c !== lastConv && window.ipc) { lastConv = c; window.ipc.postMessage('msgs|' + c); }
       if (!c) lastConv = '';
+      const id = convId();
+      if (historyId !== id) {
+        clearTimeout(retry);
+        retry = attempts = 0;
+        historyId = id;
+      }
+      if (!id || /(?:\|1\||\x1e)m\x1f/.test(c)) {
+        clearTimeout(retry);
+        retry = 0;
+      } else if (!retry && attempts < 5) {
+        retry = setTimeout(() => {
+          retry = 0;
+          if (convId() !== id) return;
+          if (!wrappers().length) {
+            window.dispatchEvent(new Event('resize'));
+            window.__smsDeskOlder();
+          }
+          check();
+          reportConv();
+        }, [150, 350, 750, 1500, 3000][attempts++]);
+      }
     } catch (e) {}
   };
   let convPending = false;
@@ -295,7 +342,19 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     let s = list;
     while (s && s !== document.body && !scrolls(s)) s = s.parentElement;
     if (!s || s === document.body) s = [...list.querySelectorAll('*')].find(scrolls);
-    if (s) s.scrollTop = 0;
+    // Empty/short lists may have no overflow yet. scrollTop = 0 alone
+    // produces no event when the view is already at the start.
+    s = s || list.querySelector('cdk-virtual-scroll-viewport, [role="log"]') || list;
+    s.scrollTop = 0;
+    s.dispatchEvent(new Event('scroll'));
+    soonConv();
+  };
+  window.__smsDeskRefresh = id => {
+    if (convId() !== id) return;
+    lastConv = '';
+    attempts = 0;
+    check();
+    reportConv();
   };
   // The page's message box, its text, and its own Send buttons.
   const composeBox = () => document.querySelector('mws-message-compose textarea, textarea[data-e2e-message-input-box], ' +
@@ -765,7 +824,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       }
       if (outside) soon();
       if (inside) soonConv();
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
     // A slow sweep in case a change was missed.
     setInterval(() => { check(); reportConv(); }, 2000);
   };

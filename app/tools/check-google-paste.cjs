@@ -204,7 +204,27 @@ async function check() {
             return [await size(key), answers.length, answers[0].split("|")[1], await size(answers[0].split("|")[2])];
         });
         assert.deepEqual(full, [[480, 360], 1, "2", [1200, 900]]);
-        console.log("Google photo paste and trusted file selection checks passed.");
+        // A newly selected, short virtual list only hydrates after a scroll
+        // notification. No message is sent or received to trigger the refresh.
+        await page.evaluate(() => {
+            history.pushState({}, "", "/web/conversations/history");
+            const list = document.querySelector("mws-messages-list");
+            list.replaceChildren();
+            window.reports = [];
+            window.ipc = { postMessage: m => reports.push(m) };
+            list.addEventListener("scroll", () => {
+                list.innerHTML = '<mws-message-wrapper><mws-text-message-part><img alt="👍"></mws-text-message-part>' +
+                    '<span class="timestamp">8:05 AM</span></mws-message-wrapper>' +
+                    '<mws-message-wrapper><span class="text-msg-content">Yes <span role="img" aria-label="🎉"></span></span></mws-message-wrapper>' +
+                    '<mws-message-wrapper><span class="reaction"><img alt="🙃"></span><span class="timestamp">8:06 AM</span></mws-message-wrapper>';
+            }, { once: true });
+            window.__smsDeskRefresh("history");
+        });
+        await page.waitForFunction(() => reports.some(m => m.startsWith("msgs|history|1|") && m.includes("👍")));
+        const messages = await page.evaluate(() => reports.filter(m => m.startsWith("msgs|history|1|")).at(-1)
+            .split("|")[3].split("\x1e").map(r => r.split("\x1f").slice(3, 6)));
+        assert.deepEqual(messages, [["👍", "8:05 AM", ""], ["Yes 🎉", "", ""]]);
+        console.log("Google history, emoji, photo paste and trusted file selection checks passed.");
     } finally {
         await browser.close();
     }

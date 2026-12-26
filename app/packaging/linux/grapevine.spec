@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Sat Dec 26 2026 Grapevine builder - 0.4.0-17
+- Improve chat focus, paste, emoji, spacing and Google history loading.
+
 * Fri Dec 25 2026 Grapevine builder - 0.4.0-16
 - Show the build number in About, and add Set up buttons in Settings.
 

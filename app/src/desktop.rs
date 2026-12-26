@@ -825,7 +825,7 @@ impl DeskApp {
                             "(()=>{{const want='{id}';\
                              const a=[...document.querySelectorAll('a[href*=\"/conversations/\"]')].find(e=>{{\
                              const m=(e.getAttribute('href')||'').match(/\\/conversations\\/([A-Za-z0-9_-]+)/);return m&&m[1]===want;}});\
-                             if(a)a.click();else location.href='https://messages.google.com/web/conversations/'+want;}})()"
+                             if(a)a.click();else location.href='https://messages.google.com/web/conversations/'+want;setTimeout(()=>window.__smsDeskRefresh?.(want),120);}})()"
                         );
                         let _ = wv.evaluate_script(&js);
                         // Typing goes to the app's own message box, not the page.
@@ -1370,19 +1370,22 @@ impl DeskApp {
         let mut out = None;
         let ready = ready && !self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
         let id = egui::Id::unique("chat-compose");
-        let has_focus = ui.memory(|m| m.has_focus(id));
         let mut just_pasted = false;
+        let unobstructed = self.settings_tab.is_none() && self.editing.is_none() && self.viewer.is_none()
+            && self.setup.is_none();
+        let unclaimed = ui.memory(|m| m.focused().is_none());
+        let paste = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PasteImage(_) | egui::Event::Paste(_))));
+        // Restore focus before TextEdit processes the first input frame, including
+        // a paste immediately after switching back from the clipboard source.
+        if ready && unobstructed && (self.focus_compose || (unclaimed && paste)) {
+            ui.memory_mut(|m| m.request_focus(id));
+            self.focus_compose = false;
+        }
+        let has_focus = ui.memory(|m| m.has_focus(id));
         let opening_google = matches!(self.view, View::GoogleChat(_)) && self.focus_compose
-            && self.image_draft.is_none() && self.google_sending.is_none()
-            && ui.memory(|m| m.focused().is_none());
-        if (ready || opening_google) && (has_focus || opening_google) && self.settings_tab.is_none() && self.editing.is_none() {
-            let image = ui.input_mut(|i| {
-                let pos = i.events.iter().rposition(|e| matches!(e, egui::Event::PasteImage(_)))?;
-                match i.events.remove(pos) {
-                    egui::Event::PasteImage(img) => Some(img),
-                    _ => None,
-                }
-            });
+            && self.image_draft.is_none() && self.google_sending.is_none() && unclaimed;
+        if paste && unobstructed && ((ready && has_focus) || opening_google) {
+            let image = ui.input_mut(|i| take_pasted_image(&mut i.events, clipboard_picture));
             if let Some(img) = image {
                 just_pasted = true;
                 match crate::photo::ClipboardImage::encode(&img) {
@@ -1489,18 +1492,20 @@ impl DeskApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let actions_w = 68.0 + 2.0 * ui.spacing().item_spacing.x;
+                        // Keep the insertion point visible even on an empty field.
+                        ui.visuals_mut().text_cursor.blink = false;
+                        ui.visuals_mut().text_cursor.stroke = egui::Stroke::new(2.0, v.text_color());
                         let edit = egui::TextEdit::multiline(&mut self.compose)
                             .id(id)
                             .frame(egui::Frame::NONE)
                             .margin(egui::Margin::symmetric(2, 8))
-                            .hint_text(if self.image_draft.is_some() { "Add a caption (optional)" } else { hint })
+                            .hint_text(if has_focus { "" } else if self.image_draft.is_some() { "Add a caption (optional)" } else { hint })
                             .desired_rows(1)
                             .desired_width((ui.available_width() - actions_w).max(40.0))
                             .interactive(ready);
                         let resp = ui.add(edit);
-                        if self.focus_compose && ready {
-                            resp.request_focus();
-                            self.focus_compose = false;
+                        if ready && resp.gained_focus() {
+                            ui.ctx().request_repaint();
                         }
                         // Right-click: cut, copy, paste and select all (Ctrl+X/C/V/A work too).
                         if ready {
@@ -1592,7 +1597,7 @@ impl DeskApp {
                 .stick_to_bottom(true)
                 .id_salt(("signal-messages", key))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = if self.compact { 3.0 } else { 7.0 };
+                    ui.spacing_mut().item_spacing.y = if self.compact { 1.0 } else { 3.0 };
                     ui.add_space(6.0);
                     if messages.is_empty() {
                         let text = if !loaded {
@@ -1650,7 +1655,7 @@ impl DeskApp {
                             }
                             None => {}
                         }
-                        ui.add_space(4.0);
+                        if !time.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
                 });
         });
@@ -1708,11 +1713,11 @@ impl DeskApp {
                 .id_salt(("google-messages", id))
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    ui.spacing_mut().item_spacing.y = if self.compact { 3.0 } else { 7.0 };
+                    ui.spacing_mut().item_spacing.y = if self.compact { 1.0 } else { 3.0 };
                     // A slow WebKit load must never replace the native chat.
                     let elapsed = self.google_opened.map(|t| t.elapsed()).unwrap_or_default();
                     let timeout = Duration::from_secs(8);
-                    if !readable && elapsed < timeout {
+                    if !conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.divider)) && elapsed < timeout {
                         ui.ctx().request_repaint_after(timeout - elapsed);
                     }
                     let waiting = if elapsed >= timeout {
@@ -1724,8 +1729,14 @@ impl DeskApp {
                         hint(ui, waiting);
                         return;
                     };
-                    if c.items.is_empty() {
-                        hint(ui, if c.found { "No messages here yet." } else { waiting });
+                    if !c.items.iter().any(|i| !i.divider) {
+                        hint(ui, if c.found && elapsed >= timeout { "No messages loaded." } else { waiting });
+                        if ui.vertical_centered(|ui| ui.button("Retry loading history")).inner.clicked() {
+                            self.google_opened = Some(Instant::now());
+                            if let Some(wv) = &self.webview {
+                                let _ = wv.evaluate_script(&format!("window.__smsDeskRefresh?.({})", js_string(id)));
+                            }
+                        }
                     } else {
                         ui.vertical_centered(|ui| {
                             let more = egui::Button::new(egui::RichText::new("Load earlier messages").size(12.0).color(pal.accent))
@@ -1812,7 +1823,7 @@ impl DeskApp {
                                 }
                             });
                         }
-                        ui.add_space(4.0);
+                        if !stamp.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
                     if let Some((text, _)) = &self.google_sending {
                         let m = signal::Message { text: text.clone(), outgoing: true, time_ms: u64::MAX, ..Default::default() };
@@ -3325,6 +3336,10 @@ fn bubble(
     let jumbo = m.text.chars().count() <= 12
         && m.text.chars().any(|c| c as u32 >= 0x2000)
         && !m.text.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation());
+    let standalone = jumbo && m.photos.is_empty() && m.quote.is_none();
+    let (fill, color) = if standalone {
+        (Color32::TRANSPARENT, ui.visuals().text_color())
+    } else { (fill, color) };
     let text_size = if jumbo { 32.0 } else { 14.5 };
     // Size the bubble to its text (up to max_w), so short messages get short bubbles.
     let p = ui.painter();
@@ -3396,12 +3411,12 @@ fn bubble(
             egui::CornerRadius { nw: 18, ne: 18, sw: 5, se: 18 }
         };
         // Room at the bottom for the reaction badge that overlaps the bubble's edge.
-        let bottom = if m.reactions.is_empty() { 8 } else { 14 };
+        let bottom = if standalone { 1 } else if m.reactions.is_empty() { 7 } else { 10 };
         let frame = egui::Frame::new()
             .fill(fill)
-            .stroke(if m.outgoing { egui::Stroke::NONE } else { egui::Stroke::new(1.0, theme::line(pal)) })
+            .stroke(if m.outgoing || standalone { egui::Stroke::NONE } else { egui::Stroke::new(1.0, theme::line(pal)) })
             .corner_radius(corners)
-            .inner_margin(egui::Margin { left: 13, right: 13, top: 8, bottom })
+            .inner_margin(egui::Margin { left: 13, right: 13, top: if standalone { 1 } else { 7 }, bottom })
             .show(ui, |ui| {
                 ui.set_width(content_w);
                 ui.vertical(|ui| {
@@ -3537,7 +3552,7 @@ fn bubble(
     // (or takes back) that reaction.
     if !m.reactions.is_empty() {
         let v = ui.visuals().clone();
-        let chip_h = 26.0;
+        let chip_h = 22.0;
         let gap = 3.0;
         let chips: Vec<(String, Arc<egui::Galley>, f32)> = m
             .reactions
@@ -3545,14 +3560,14 @@ fn bubble(
             .map(|(e, n)| {
                 let label = if *n > 1 { format!("{e} {n}") } else { e.clone() };
                 let g = ui.painter().layout_no_wrap(label, FontId::proportional(16.0), v.text_color());
-                let w = (g.size().x + 14.0).max(chip_h);
+                let w = (g.size().x + 4.0).max(chip_h);
                 (e.clone(), g, w)
             })
             .collect();
         let total: f32 = chips.iter().map(|c| c.2).sum::<f32>() + gap * (chips.len() as f32 - 1.0);
         let mut x = if m.outgoing { bubble_rect.min.x + 8.0 } else { bubble_rect.max.x - 8.0 - total };
-        // A little over a third of each badge sits on the bubble, the rest hangs below it.
-        let inside = 10.0;
+        // Keep the glyph on the chat background for contrast without a badge.
+        let inside = 2.0;
         let top = bubble_rect.max.y - inside;
         // The space the badges take below the bubble.
         ui.add_space(chip_h - inside);
@@ -3563,13 +3578,6 @@ fn bubble(
             let resp = ui.interact(r, id, if can_react { Sense::click() } else { Sense::hover() });
             let mine = m.mine.as_deref() == Some(e.as_str());
             let p = ui.painter();
-            // A ring in the chat's background colour makes the badge look cut out of the bubble.
-            p.rect_filled(r.expand(2.0), chip_h / 2.0 + 2.0, pal.panel);
-            let fill = if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { pal.received };
-            p.rect_filled(r, chip_h / 2.0, fill);
-            if mine {
-                p.rect_stroke(r, chip_h / 2.0, egui::Stroke::new(1.5, v.hyperlink_color), egui::StrokeKind::Inside);
-            }
             p.galley(r.center() - g.size() / 2.0, g, v.text_color());
             let resp = resp.on_hover_text(if mine { "Your reaction (click to take back)" } else { "Add this reaction" });
             if resp.clicked() {
@@ -3799,6 +3807,41 @@ fn draw_link_mark(p: &egui::Painter, c: Pos2, color: Color32) {
     }
 }
 
+// Some apps put both a bitmap and its URL on the clipboard. egui-winit
+// reports only text in that case. Read pixels only for a composer paste.
+fn clipboard_picture() -> Option<Arc<egui::ColorImage>> {
+    let raw = arboard::Clipboard::new().ok()?.get_image().ok()?;
+    Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        [raw.width, raw.height], &raw.bytes,
+    )))
+}
+
+fn take_pasted_image(events: &mut Vec<egui::Event>, fallback: impl FnOnce() -> Option<Arc<egui::ColorImage>>)
+    -> Option<Arc<egui::ColorImage>>
+{
+    let pos = events.iter().rposition(|e| matches!(e, egui::Event::PasteImage(_) | egui::Event::Paste(_)))?;
+    let image = match &events[pos] {
+        egui::Event::PasteImage(image) => image.clone(),
+        egui::Event::Paste(_) => fallback()?,
+        _ => return None,
+    };
+    events.remove(pos);
+    Some(image)
+}
+
+#[test]
+fn composer_paste_respects_clipboard_formats() {
+    let mut events = vec![egui::Event::Paste("caption".into())];
+    assert!(take_pasted_image(&mut events, || None).is_none());
+    assert!(matches!(&events[..], [egui::Event::Paste(s)] if s == "caption"));
+    let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]));
+    assert!(take_pasted_image(&mut events, || Some(image.clone())).is_some());
+    assert!(events.is_empty());
+    events.push(egui::Event::PasteImage(image));
+    assert!(take_pasted_image(&mut events, || panic!("already have pixels")).is_some());
+    assert!(events.is_empty());
+}
+
 /// The message box's right-click menu: cut, copy, paste, select all.
 fn edit_menu(ui: &mut egui::Ui, id: egui::Id, chars: usize) {
     let ctx = ui.ctx().clone();
@@ -4020,7 +4063,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
         m(5, false, "Parking is at www.example.net/lot-b"),
         signal::Message { photos: vec![photo], ..m(3, false, "Great. Are we still on for Saturday?") },
         drive,
-        m(1, true, "😂👍"),
+        m(1, true, "👍"),
     ];
     if sample_google { View::GoogleChat("s1".into()) } else { View::SignalChat(key) }
 }

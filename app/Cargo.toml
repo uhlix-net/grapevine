@@ -70,6 +70,11 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "clip
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # The Signal database key is kept in the login Keychain.
 security-framework = "3"
+# Google's Send button ignores scripted clicks, so the app clicks the web view itself.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSProcessInfo"] }
+# Maps the large system emoji font instead of loading it.
+memmap2 = "0.9"
 
 # Signal's database layer: the SQLCipher build presage is tested with.
 [patch.crates-io]

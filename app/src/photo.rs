@@ -207,7 +207,7 @@ impl ClipboardImage {
     }
 
     pub fn google_script(&self, id: &str, caption: &str, reply: Option<(&str, usize, &str)>, token: u64) -> String {
-        let payload = serde_json::json!([id, caption, STANDARD.encode(&self.png), reply, token, cfg!(windows)]);
+        let payload = serde_json::json!([id, caption, STANDARD.encode(&self.png), reply, token, cfg!(any(windows, target_os = "macos"))]);
         format!("if(location.origin==='https://messages.google.com') window.__smsDeskPhoto(...{payload})")
     }
 }

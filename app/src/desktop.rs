@@ -56,6 +56,31 @@ fn web_bounds(px: [i32; 4]) -> wry::Rect {
 #[cfg(target_os = "linux")]
 fn web_bounds(px: [i32; 4]) -> [i32; 4] { px }
 
+/// A real left click at a point of the web view (in its own points). It goes straight to the
+/// view, which works while the page is out of sight.
+#[cfg(target_os = "macos")]
+fn mac_click(webview: &WebView, x: f64, y: f64) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSProcessInfo};
+    use wry::WebViewExtMacOS;
+    let view = webview.webview();
+    let Some(window) = view.window() else { return };
+    let y = if view.isFlipped() { y } else { view.bounds().size.height - y };
+    let at = view.convertPoint_toView(NSPoint::new(x, y), None);
+    for (kind, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at, NSEventModifierFlags::empty(), NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(), None, 0, 1, pressure,
+        );
+        let Some(event) = event else { return };
+        if kind == NSEventType::LeftMouseDown {
+            view.mouseDown(&event);
+        } else {
+            view.mouseUp(&event);
+        }
+    }
+}
+
 /// A chat-menu action being run on Google's page.
 struct PageAction {
     key: String,
@@ -106,6 +131,9 @@ struct Shared {
     google_conv: Option<(GoogleConv, Instant)>,
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
+    /// Where the page asks for a real click (CSS pixels), while sending.
+    #[cfg(target_os = "macos")]
+    click_at: Option<(f64, f64)>,
     photo_result: Option<(u64, bool, String)>,
     /// A full-size picture the page sent back: (viewer token, base64).
     full_photo: Option<(u64, String)>,
@@ -479,6 +507,14 @@ impl DeskApp {
                     }
                     c_ipc.request_repaint();
                 }
+            } else if let Some(_at) = body.strip_prefix("click|") {
+                #[cfg(target_os = "macos")]
+                if let Some((x, y)) = _at.split_once(',') {
+                    if let (Ok(x), Ok(y), Ok(mut s)) = (x.parse(), y.parse(), s_ipc.lock()) {
+                        s.click_at = Some((x, y));
+                    }
+                    c_ipc.request_repaint();
+                }
             } else if let Some(rest) = body.strip_prefix("send|") {
                 let (flag, why) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
@@ -552,7 +588,11 @@ impl DeskApp {
                 // A tiny watcher inside the page reports whether the conversation list is showing
                 // and which conversations it lists; Google Messages switches screens without
                 // reloading, so the address alone can't be trusted.
-                .with_initialization_script(STATUS_SCRIPT)
+                .with_initialization_script(if cfg!(target_os = "macos") {
+                    format!("window.__grapevineNativeClick = true;\n{STATUS_SCRIPT}")
+                } else {
+                    STATUS_SCRIPT.to_owned()
+                })
                 .with_ipc_handler(move |req| ipc(req.body()))
                 .with_on_page_load_handler(load)
                 .with_document_title_changed_handler(title_changed)
@@ -2680,6 +2720,18 @@ impl eframe::App for DeskApp {
             }
         }
 
+        // Only ever click while something the person chose to send is waiting.
+        #[cfg(target_os = "macos")]
+        {
+            let at = self.shared.lock().unwrap().click_at.take();
+            let sending = self.google_sending.is_some()
+                || self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
+            if let (Some((x, y)), true, Some(wv)) = (at, sending, &self.webview) {
+                mac_click(wv, x * self.zoom(), y * self.zoom());
+                let _ = wv.focus_parent();
+            }
+        }
+
         // How sending through Google's page went. On failure the text goes back in the box.
         let sent = self.shared.lock().unwrap().send_result.take();
         if sent.is_some() {
@@ -4353,19 +4405,71 @@ fn use_windows_fonts(ctx: &egui::Context) {
     }
 }
 
-/// The system font in front of the built-in ones (which still supply emoji and symbols).
+/// Helvetica Neue for text and Apple's colour emoji, with the built-in fonts behind them.
+#[cfg(target_os = "macos")]
+fn mac_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut add = |name: &str, path: &str, index: u32| {
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        // Mapped, not read: the emoji font is very large. System fonts don't change while we
+        // run, and the mapping lives as long as the program.
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return false };
+        let mut data = egui::FontData::from_static(Box::leak(Box::new(map)));
+        data.index = index;
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        true
+    };
+    let text = "/System/Library/Fonts/HelveticaNeue.ttc";
+    let ui = add("ui", text, 0);
+    let strong = add("strong", text, 1);
+    let emoji = add("emoji", "/System/Library/Fonts/Apple Color Emoji.ttc", 0);
+    let family = |first: &str, has_first: bool| {
+        let mut list = Vec::new();
+        if has_first {
+            list.push(first.to_owned());
+        }
+        if emoji {
+            list.push("emoji".to_owned());
+        }
+        list.extend(builtin.iter().cloned());
+        list
+    };
+    let (regular, bold) = (family("ui", ui), family("strong", strong));
+    fonts.families.insert(FontFamily::Proportional, regular);
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    if emoji {
+        fonts.families.entry(FontFamily::Monospace).or_default().push("emoji".to_owned());
+    }
+    fonts
+}
+
 #[cfg(target_os = "macos")]
 fn use_mac_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut bold = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-        fonts.font_data.insert("ui".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".to_owned());
-        bold.insert(0, "ui".to_owned());
-    }
-    fonts.families.insert(FontFamily::Name("bold".into()), bold);
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(mac_fonts());
     BOLD_FONT.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_emoji_are_drawn_in_colour_and_letters_are_not() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(mac_fonts());
+    let mut drawn = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for family in [FontFamily::Proportional, FontFamily::Name("bold".into())] {
+            let galley = ui.painter().layout_no_wrap("A1😀👍🙏😂".into(), FontId::new(32.0, family), Color32::WHITE);
+            drawn.push(galley.rows[0].row.glyphs.iter().map(|g| (g.chr, g.is_color, g.uv_rect.min)).collect::<Vec<_>>());
+        }
+    });
+    output.textures_delta.clear();
+    for glyphs in drawn {
+        for (chr, colour, _) in &glyphs {
+            assert_eq!(*colour, !chr.is_ascii(), "{glyphs:?}");
+        }
+        let places: std::collections::HashSet<_> = glyphs.iter().map(|g| g.2).collect();
+        assert_eq!(places.len(), glyphs.len(), "each character has its own picture: {glyphs:?}");
+    }
 }
 
 // The windowing backend sets ICON_SMALL. Supply ICON_BIG explicitly for the taskbar.

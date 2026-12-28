@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Mon Dec 28 2026 Grapevine builder - 0.4.0-23
+- New Signal chat lists only people in the phone's address book.
+
 * Mon Dec 28 2026 Grapevine builder - 0.4.0-22
 - Service badges in the New chat dialog.
 

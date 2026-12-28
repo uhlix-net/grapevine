@@ -415,10 +415,9 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
     let dirty = Rc::new(Cell::new(true));
     let names = Rc::new(RefCell::new(Names::default()));
 
-    // Right after linking the contact list may still be empty: fetch it from Signal's
-    // storage service (where the phone keeps contacts and groups).
-    let no_contacts = manager.store().contacts().await.map(|mut it| it.next().is_none()).unwrap_or(true);
-    if no_contacts {
+    // Fetch contacts and groups from Signal's storage service (where the phone keeps them),
+    // which also says who is in the phone's address book.
+    {
         let m = manager.clone();
         let d = dirty.clone();
         tokio::task::spawn_local(async move {
@@ -775,8 +774,12 @@ async fn refresh_chats(manager: &Mgr, saved: &Saved, names: &Rc<RefCell<Names>>,
             push(Thread::Group(k), &mut threads);
         }
     }
+    // Only people in the phone's address book are offered for a new chat; Signal also keeps
+    // records of group members, message requests and the like.
+    let saved_people: HashSet<uuid_type::Uuid> =
+        store.address_book().await.unwrap_or_default().into_iter().collect();
     let contacts: Vec<(String, String, String)> = match store.contacts().await {
-        Ok(all) => all.flatten().filter(|c| c.uuid != me).filter_map(|c| {
+        Ok(all) => all.flatten().filter(|c| c.uuid != me && saved_people.contains(&c.uuid)).filter_map(|c| {
             let number = c.phone_number.as_ref().map(ToString::to_string).unwrap_or_default();
             let name = Some(c.name.trim()).filter(|n| !n.is_empty()).unwrap_or(&number).to_owned();
             (!name.is_empty()).then(|| (key_of(&Thread::Contact(ServiceId::Aci(Aci::from(c.uuid)))), name, number))
@@ -1305,6 +1308,43 @@ mod tests {
         a.size = Some(100);
         a.content_type = Some("application/pdf".into());
         assert!(!is_photo(&a));
+    }
+
+    #[test]
+    fn only_saved_people_are_in_the_address_book() {
+        use presage::libsignal_service::proto::{contact_record::Name, ContactRecord};
+        use presage::model::contacts::in_address_book;
+        // A profile name (what people call themselves) doesn't make them a saved contact.
+        let mut record = ContactRecord { given_name: "Profile".into(), e164: "+15550100".into(), ..Default::default() };
+        assert!(!in_address_book(&record));
+        record.system_given_name = "Saved".into();
+        assert!(in_address_book(&record));
+        record.hidden = true;
+        assert!(!in_address_book(&record));
+        record.hidden = false;
+        record.system_given_name.clear();
+        record.nickname = Some(Name { given: "Nick".into(), family: String::new() });
+        assert!(in_address_book(&record));
+    }
+
+    #[test]
+    fn address_book_is_stored_and_cleared() {
+        let dir = std::env::temp_dir().join(format!("grapevine-book-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("signal.db3");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut store = SqliteStore::open_with_passphrase(&db.to_string_lossy(), Some("test"), OnNewIdentity::Trust)
+                .await.unwrap();
+            let person = uuid_type::Uuid::from_u128(7);
+            assert!(store.address_book().await.unwrap().is_empty());
+            store.set_in_address_book(person, true).await.unwrap();
+            store.set_in_address_book(person, true).await.unwrap();
+            assert_eq!(store.address_book().await.unwrap(), [person]);
+            store.set_in_address_book(person, false).await.unwrap();
+            assert!(store.address_book().await.unwrap().is_empty());
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

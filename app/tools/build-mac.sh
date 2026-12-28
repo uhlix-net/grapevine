@@ -43,4 +43,12 @@ PLIST
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" "dist/Grapevine-$version-$build-arm64.zip"
+# A disk image to drag the app from into Applications.
+dmg="dist/Grapevine-$version-$build-arm64.dmg"
+stage=$(mktemp -d)
+ditto "$app" "$stage/Grapevine.app"
+ln -s /Applications "$stage/Applications"
+hdiutil create -volname Grapevine -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+rm -rf "$stage"
+hdiutil verify "$dmg" >/dev/null
 echo "Built $app ($version build $build, macOS $MACOSX_DEPLOYMENT_TARGET or later)"

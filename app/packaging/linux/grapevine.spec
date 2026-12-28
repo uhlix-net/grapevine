@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Mon Dec 28 2026 Grapevine builder - 0.4.0-18
+- Clickable links in messages; chat actions stay in the app; archived Messages chats; no flash between chats.
+
 * Sat Dec 26 2026 Grapevine builder - 0.4.0-17
 - Improve chat focus, paste, emoji, spacing and Google history loading.
 

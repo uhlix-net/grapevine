@@ -312,6 +312,12 @@ pub fn allowed(url: &str) -> bool {
 
 /// The first web link in a message, as it would be opened.
 pub fn first_url(text: &str) -> Option<String> {
+    links(text).into_iter().next().map(|(_, url)| url)
+}
+
+/// Every web link in `text`: where it sits (bytes) and the address it opens.
+pub fn links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut found = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')) {
         let lower = word.to_ascii_lowercase();
         let start = ["https://", "http://", "www."].iter().filter_map(|p| lower.find(p)).min();
@@ -338,11 +344,12 @@ pub fn first_url(text: &str) -> Option<String> {
         let full = if link.to_ascii_lowercase().starts_with("www.") { format!("https://{link}") } else { link.to_owned() };
         if let Ok(u) = reqwest::Url::parse(&full) {
             if u.host_str().is_some_and(|h| h.contains('.') && !h.starts_with('.') && !h.ends_with('.')) {
-                return Some(full);
+                let at = link.as_ptr() as usize - text.as_ptr() as usize;
+                found.push((at..at + link.len(), full));
             }
         }
     }
-    None
+    found
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -553,6 +560,15 @@ mod tests {
         assert_eq!(first_url("wiki: https://en.wikipedia.org/wiki/Rust_(language)."), Some("https://en.wikipedia.org/wiki/Rust_(language)".into()));
         assert_eq!(first_url("no link here"), None);
         assert_eq!(first_url("http://localhost"), None);
+    }
+
+    #[test]
+    fn finds_every_link_and_its_place() {
+        let text = "é https://a.example/x, then\nwww.b.example.";
+        let found = links(text);
+        assert_eq!(found.iter().map(|(r, _)| &text[r.clone()]).collect::<Vec<_>>(), ["https://a.example/x", "www.b.example"]);
+        assert_eq!(found[1].1, "https://www.b.example");
+        assert!(links("no links here").is_empty());
     }
 
     #[test]

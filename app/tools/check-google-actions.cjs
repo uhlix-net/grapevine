@@ -27,25 +27,40 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                 b.onclick = () => { document.querySelectorAll('[role="menuitem"]').forEach(e => e.remove()); run(); };
                 document.body.append(b);
             };
-            document.querySelector("button").onclick = () => {
-                item("Archive", () => {});
+            const row = () => document.querySelector("mws-conversation-list-item");
+            const original = row().cloneNode(true);
+            window.restore = () => { row()?.remove(); const r = original.cloneNode(true); r.querySelector("button").onclick = menu; document.body.append(r); };
+            const menu = () => {
+                item("Archive", () => { if (!window.ignore) row().remove(); });
                 item("Block & report spam", () => {
+                    if (window.ignore) return;
                     const d = document.createElement("mat-dialog-container");
                     d.id = "ask";
                     document.body.append(d);
                 });
             };
+            document.querySelector("button").onclick = menu;
         });
         await page.addScriptTag({ content: script });
-        const seen = n => page.waitForFunction(n => results.length >= n, n);
+        const seen = n => page.waitForFunction(n => results.length >= n, n, { timeout: 15000 });
         await page.evaluate(() => __smsDeskAction("abc", "archive"));
         await seen(1);
-        page.evaluate(() => __smsDeskAction("abc", "block"));
-        await seen(2);
-        await page.evaluate(() => document.getElementById("ask").remove());
+        await page.evaluate(() => { restore(); window.ignore = true; });
+        await page.evaluate(() => __smsDeskAction("abc", "archive")); // click ignored
+        await page.evaluate(() => __smsDeskAction("abc", "block"));   // no question appears
         await seen(3);
-        await page.evaluate(() => __smsDeskArchived()); // no Archived entry: reports failure
+        await page.evaluate(() => { restore(); window.ignore = false; });
+        page.evaluate(() => __smsDeskAction("abc", "block"));
         await seen(4);
+        await page.evaluate(() => document.getElementById("ask").remove()); // cancelled
+        await seen(5);
+        await page.evaluate(() => restore());
+        page.evaluate(() => __smsDeskAction("abc", "block"));
+        await seen(6);
+        await page.evaluate(() => { document.querySelector("mws-conversation-list-item").remove(); document.getElementById("ask").remove(); });
+        await seen(7);
+        await page.evaluate(() => __smsDeskArchived()); // no Archived entry: reports failure
+        await seen(8);
         await page.evaluate(() => {
             const a = document.createElement("button");
             a.setAttribute("role", "menuitem");
@@ -54,9 +69,13 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             document.body.append(a);
             return __smsDeskArchived();
         });
-        await seen(5);
+        await seen(9);
         assert.deepEqual(await page.evaluate(() => results), [
             "action|ok|archive|Archive",
+            "action|fail|archive|Google did not act on it",
+            "action|fail|block|Google did not act on it",
+            "action|ask|block|Block & report spam",
+            "action|kept|block|Block & report spam",
             "action|ask|block|Block & report spam",
             "action|done|block|Block & report spam",
             "archived|fail",

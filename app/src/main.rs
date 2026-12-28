@@ -171,10 +171,19 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       // Google may ask first: the app shows the page until that question is gone.
       let asked = null;
       for (let i = 0; i < 20 && !asked; i++) { await sleep(75); asked = dialogs().find(d => !before.has(d)); }
-      if (!asked) return post(true, label);
+      // Archiving, blocking and deleting are believed only once the chat leaves the list.
+      const removes = act === 'archive' || act === 'block' || act === 'trash';
+      const gone = async () => {
+        for (let i = 0; i < 40; i++) { if (!anchorFor(id)) return true; await sleep(100); }
+        return false;
+      };
+      if (!asked) {
+        if (removes && !(await gone())) return post(false, 'Google did not act on it');
+        return post(true, label);
+      }
       report('ask', act, label);
       while (asked.isConnected) await sleep(200);
-      report('done', act, label);
+      report(!removes || await gone() ? 'done' : 'kept', act, label);
     } catch (e) { post(false, String((e && e.message) || e)); }
   };
   // The open conversation, for the app's own chat screen: 'msgs|<id>|<1 when its message list

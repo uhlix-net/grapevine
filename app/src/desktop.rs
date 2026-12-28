@@ -204,6 +204,9 @@ struct DeskApp {
     show_archived: bool,
     drawn: Option<(View, bool)>,
     google_action: Option<PageAction>,
+    /// Recently shown chats' messages, drawn while a chat is being read again.
+    signal_seen: Vec<(String, Vec<signal::Message>)>,
+    google_seen: Vec<combined::GoogleConv>,
     /// A short note at the top of the list (how a chat action went), with when it was set.
     list_notice: Option<(String, Instant)>,
     /// A Signal chat waiting for "Delete" to be confirmed: (key, name).
@@ -368,6 +371,8 @@ impl DeskApp {
             show_archived: false,
             drawn: None,
             google_action: None,
+            signal_seen: Vec::new(),
+            google_seen: Vec::new(),
             list_notice: None,
             editing: None,
             confirm_delete: None,
@@ -1003,35 +1008,41 @@ impl DeskApp {
         let Some(mut action) = self.google_action.take() else { return };
         let removes = matches!(action.act, "archive" | "block" | "trash");
         let was_open = action.back == View::GoogleChat(action.key.clone());
+        // Only steer the view if the person hasn't gone somewhere else meanwhile.
+        let here = self.view == View::Web || self.view == action.back;
+        let open_now = self.view == View::GoogleChat(action.key.clone());
         match state {
             "ask" => {
                 action.asking = true;
                 self.google_action = Some(action);
                 self.show_web();
             }
-            // Google's question was answered (or dismissed): back to the app.
-            "done" => {
-                self.web_requested = false;
-                if removes && was_open {
-                    self.go_home();
-                } else {
-                    self.view = action.back;
+            // Google's question was answered: the chat went ("done") or stayed ("kept").
+            "done" | "kept" => {
+                if self.view == View::Web {
+                    self.web_requested = false;
+                    if state == "done" && removes && was_open {
+                        self.go_home();
+                    } else {
+                        self.view = action.back;
+                    }
                 }
             }
             "ok" => {
-                if removes && was_open {
+                if removes && open_now {
                     self.go_home();
                 }
                 self.notice(format!("Google Messages: {text}."));
             }
-            _ => {
+            _ if here => {
                 // Don't leave the person stuck: show Google's own list so its menu can be used.
                 self.page_list_shown = true;
                 self.show_web();
                 self.notice(format!(
-                    "That couldn't be done from here ({text}). Google's own chat list is showing now; use its menu for this chat."
+                    "That couldn't be confirmed ({text}). Google's own chat list is showing now; check this chat there."
                 ));
             }
+            _ => self.notice(format!("Google Messages couldn't confirm that ({text}).")),
         }
     }
 
@@ -1675,7 +1686,7 @@ impl DeskApp {
         }
         let rect = ui.available_rect_before_wrap();
         let pal = self.palette(ui.ctx());
-        let (name, group, messages, notice, ready, loaded) = {
+        let (name, group, mut messages, notice, ready, loaded) = {
             let s = self.signal.lock();
             let chat = s.chats.iter().find(|c| c.key == key);
             (
@@ -1687,6 +1698,15 @@ impl DeskApp {
                 s.open.as_deref() == Some(key),
             )
         };
+        if loaded {
+            self.signal_seen.retain(|(k, _)| k != key);
+            self.signal_seen.push((key.to_owned(), messages.clone()));
+            if self.signal_seen.len() > 8 {
+                self.signal_seen.remove(0);
+            }
+        } else if let Some((_, seen)) = self.signal_seen.iter().find(|(k, _)| k == key) {
+            messages = seen.clone();
+        }
         let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
         let what = match (group, ready) {
             (true, true) => "Signal group · end-to-end encrypted",
@@ -1795,7 +1815,20 @@ impl DeskApp {
                 .filter(|c| c.id == id && (self.sample_google || page_id.as_deref() == Some(id)));
             (name.unwrap_or_else(|| "Text messages".to_owned()), conv)
         };
+        // Only what the page is showing now counts for sending; an earlier reading is for display.
         let readable = conv.as_ref().is_some_and(|c| c.found);
+        let has_messages = |c: &combined::GoogleConv| c.items.iter().any(|i| !i.divider);
+        let shown = match &conv {
+            Some(c) if has_messages(c) => {
+                self.google_seen.retain(|s| s.id != c.id);
+                self.google_seen.push(c.clone());
+                if self.google_seen.len() > 8 {
+                    self.google_seen.remove(0);
+                }
+                conv.clone()
+            }
+            _ => self.google_seen.iter().find(|s| s.id == id).cloned().or_else(|| conv.clone()),
+        };
         let ready = connected && readable;
         let group = conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.outgoing && !i.sender.is_empty()));
 
@@ -1831,7 +1864,13 @@ impl DeskApp {
                     } else {
                         "Loading…"
                     };
-                    let Some(c) = &conv else {
+                    // A quick read needs no "Loading…" flashed up first.
+                    let quiet = Duration::from_millis(400);
+                    if elapsed < quiet && !shown.as_ref().is_some_and(&has_messages) {
+                        ui.ctx().request_repaint_after(quiet - elapsed);
+                        return;
+                    }
+                    let Some(c) = &shown else {
                         hint(ui, waiting);
                         return;
                     };
@@ -2607,7 +2646,7 @@ impl eframe::App for DeskApp {
             self.page_action_report(&state, &text);
         }
         if let Some(a) = self.google_action.as_ref().filter(|a| !a.asking) {
-            if a.started.elapsed() > Duration::from_secs(10) {
+            if a.started.elapsed() > Duration::from_secs(15) {
                 self.page_action_report("fail", "no answer from the page");
             } else {
                 ctx.request_repaint_after(Duration::from_secs(1));
@@ -2806,7 +2845,12 @@ impl eframe::App for DeskApp {
         // A chat's first layout starts at its top: lay it out again before it is drawn.
         let filled = match &self.view {
             View::SignalChat(key) => self.signal.lock().open.as_deref() == Some(key.as_str()),
-            View::GoogleChat(id) => self.shared.lock().unwrap().google_conv.as_ref().is_some_and(|(c, _)| c.id == *id),
+            View::GoogleChat(id) => {
+                let open = self.sample_google || self.open_google_id().as_deref() == Some(id.as_str());
+                let s = self.shared.lock().unwrap();
+                (open && s.google_conv.as_ref().is_some_and(|(c, _)| c.id == *id))
+                    || self.google_seen.iter().any(|c| c.id == *id)
+            }
             _ => false,
         };
         if self.drawn.as_ref() != Some(&(self.view.clone(), filled)) {
@@ -3744,19 +3788,7 @@ fn message_text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
         ui, &response, pos, galley.clone(), color, egui::Stroke::NONE,
     );
     let Some(pointer) = response.hover_pos() else { return };
-    // The character under the pointer (not merely the nearest one).
-    let mut chars = 0;
-    let mut under = None;
-    for row in &galley.rows {
-        for glyph in &row.row.glyphs {
-            if glyph.logical_rect().translate(pos.to_vec2() + row.pos.to_vec2()).contains(pointer) {
-                under = Some(chars);
-            }
-            chars += 1;
-        }
-        chars += usize::from(row.ends_with_newline);
-    }
-    let Some((byte, _)) = under.and_then(|i| text.char_indices().nth(i)) else { return };
+    let Some(byte) = byte_under(&galley, text, (pointer - pos).to_pos2()) else { return };
     if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&byte)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if response.clicked() {
@@ -3764,6 +3796,45 @@ fn message_text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
         }
         response.on_hover_text(url);
     }
+}
+
+/// The character (as a byte offset) drawn at `at`, not merely the nearest one.
+fn byte_under(galley: &egui::Galley, text: &str, at: Pos2) -> Option<usize> {
+    let mut chars = 0;
+    let mut under = None;
+    for row in &galley.rows {
+        for glyph in &row.row.glyphs {
+            if glyph.logical_rect().translate(row.pos.to_vec2()).contains(at) {
+                under = Some(chars);
+            }
+            chars += 1;
+        }
+        chars += usize::from(row.ends_with_newline);
+    }
+    under.and_then(|i| text.char_indices().nth(i)).map(|(byte, _)| byte)
+}
+
+#[test]
+fn a_link_is_hit_after_emoji_newlines_and_wrapping() {
+    let text = "Hi 👍\nsee https://example.com/a/very/long/path/that/has/to/wrap/onto/more/rows ok";
+    let ctx = egui::Context::default();
+    let mut found = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(14.0), Color32::WHITE, 120.0);
+        let galley = ui.painter().layout_job(job);
+        assert!(galley.rows.len() > 3);
+        for row in &galley.rows {
+            for glyph in &row.row.glyphs {
+                let at = glyph.logical_rect().translate(row.pos.to_vec2()).center();
+                if let Some(byte) = byte_under(&galley, text, at) {
+                    found.push((glyph.chr, text[byte..].chars().next().unwrap()));
+                }
+            }
+        }
+    });
+    output.textures_delta.clear();
+    assert!(found.len() > 40);
+    assert!(found.iter().all(|(drawn, hit)| drawn == hit), "{found:?}");
 }
 
 fn bubble_link(m: &signal::Message, previews: &Previews) -> LinkView {
@@ -4158,7 +4229,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
                 item(false, false, "Hi! This is a reminder of your cleaning appointment on Thursday.", "4:12 PM", ""),
                 item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", ""),
                 item(true, false, "Today", "", ""),
-                item(false, false, "Done. Here is the map to our new office.", "8:02 AM", ""),
+                item(false, false, "Done 👍 Here is the map to our new office: https://example.com/maps/new-office/parking-and-entrance", "8:02 AM", ""),
                 item(false, false, "", "8:02 AM", "Photo"),
                 item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", ""),
                 answer,

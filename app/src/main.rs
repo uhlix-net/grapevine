@@ -119,8 +119,23 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   const btnLabel = b => clean(b.getAttribute('aria-label') || b.getAttribute('title') || b.getAttribute('data-tooltip') || itemText(b) || '');
   const PATS = { archive: /archive/i, block: /block|spam/i, trash: /delete|trash/i, mute: /mute|notification/i,
     unread: /mark as unread/i, read: /mark as read/i };
+  const report = (state, act, text) => { if (window.ipc) window.ipc.postMessage('action|' + state + '|' + act + '|' + clean(text)); };
+  const dialogs = () => [...document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')];
+  // Opens the list of archived chats from the page's main menu.
+  window.__smsDeskArchived = async () => {
+    const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
+      .find(e => /^archived( conversations| messages)?$/i.test(itemText(e)));
+    let hit = find();
+    if (!hit) {
+      const menu = document.querySelector('[data-e2e-main-nav-menu], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
+      if (menu) menu.click();
+      for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
+    }
+    if (hit) hit.click();
+    if (window.ipc) window.ipc.postMessage('archived|' + (hit ? 'ok' : 'fail'));
+  };
   window.__smsDeskAction = async (id, act) => {
-    const post = (ok, text) => { if (window.ipc) window.ipc.postMessage('action|' + (ok ? 'ok' : 'fail') + '|' + act + '|' + clean(text)); };
+    const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
     try {
       const pat = PATS[act];
       if (!pat) return post(false, 'unknown action');
@@ -151,8 +166,24 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         return post(false, seenAny ? 'its menu has no such option' : "its menu didn't open");
       }
       const label = itemText(hit);
+      const before = new Set(dialogs());
       hit.click();
-      post(true, label);
+      // Google may ask first: the app shows the page until that question is gone.
+      let asked = null;
+      for (let i = 0; i < 20 && !asked; i++) { await sleep(75); asked = dialogs().find(d => !before.has(d)); }
+      // Archiving, blocking and deleting are believed only once the chat leaves the list.
+      const removes = act === 'archive' || act === 'block' || act === 'trash';
+      const gone = async () => {
+        for (let i = 0; i < 40; i++) { if (!anchorFor(id)) return true; await sleep(100); }
+        return false;
+      };
+      if (!asked) {
+        if (removes && !(await gone())) return post(false, 'Google did not act on it');
+        return post(true, label);
+      }
+      report('ask', act, label);
+      while (asked.isConnected) await sleep(200);
+      report(!removes || await gone() ? 'done' : 'kept', act, label);
     } catch (e) { post(false, String((e && e.message) || e)); }
   };
   // The open conversation, for the app's own chat screen: 'msgs|<id>|<1 when its message list

@@ -54,6 +54,16 @@ fn web_bounds(px: [i32; 4]) -> wry::Rect {
 #[cfg(target_os = "linux")]
 fn web_bounds(px: [i32; 4]) -> [i32; 4] { px }
 
+/// A chat-menu action being run on Google's page.
+struct PageAction {
+    key: String,
+    act: &'static str,
+    started: Instant,
+    /// Where the person was, to return there once Google's question is answered.
+    back: View,
+    asking: bool,
+}
+
 fn bold() -> FontFamily {
     if BOLD_FONT.load(Ordering::Relaxed) {
         FontFamily::Name("bold".into())
@@ -81,7 +91,11 @@ struct Shared {
     google_chats: Vec<GoogleChat>,
     edited_chats: std::collections::HashSet<String>,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
-    action_result: Option<(bool, String, String)>,
+    action_result: Option<(String, String, String)>,
+    /// The page is listing archived chats, so its list is not the inbox.
+    viewing_archive: bool,
+    /// Whether the page's Archived list could be opened.
+    archive_result: Option<bool>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
     list_ready: bool,
     /// When the page last started loading.
@@ -188,6 +202,11 @@ struct DeskApp {
     page_list_shown: bool,
     /// Show archived Signal chats at the end of the list.
     show_archived: bool,
+    drawn: Option<(View, bool)>,
+    google_action: Option<PageAction>,
+    /// Recently shown chats' messages, drawn while a chat is being read again.
+    signal_seen: Vec<(String, Vec<signal::Message>)>,
+    google_seen: Vec<combined::GoogleConv>,
     /// A short note at the top of the list (how a chat action went), with when it was set.
     list_notice: Option<(String, Instant)>,
     /// A Signal chat waiting for "Delete" to be confirmed: (key, name).
@@ -350,6 +369,10 @@ impl DeskApp {
             hide_sent: None,
             page_list_shown: false,
             show_archived: false,
+            drawn: None,
+            google_action: None,
+            signal_seen: Vec::new(),
+            google_seen: Vec::new(),
             list_notice: None,
             editing: None,
             confirm_delete: None,
@@ -423,7 +446,9 @@ impl DeskApp {
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("chats|") {
                 if let Ok(mut s) = s_ipc.lock() {
-                    s.google_chats = combined::parse_google_report(rest);
+                    if !s.viewing_archive {
+                        s.google_chats = combined::parse_google_report(rest);
+                    }
                 }
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("msgs|") {
@@ -463,13 +488,18 @@ impl DeskApp {
                     s.list_ready = true;
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("archived|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.archive_result = Some(rest == "ok");
+                }
+                c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("action|") {
                 let mut parts = rest.splitn(3, '|');
-                let ok = parts.next() == Some("ok");
+                let state = parts.next().unwrap_or("").to_owned();
                 let act = parts.next().unwrap_or("").to_owned();
                 let text: String = parts.next().unwrap_or("").chars().take(120).collect();
                 if let Ok(mut s) = s_ipc.lock() {
-                    s.action_result = Some((ok, act, text));
+                    s.action_result = Some((state, act, text));
                 }
                 c_ipc.request_repaint();
             }
@@ -593,6 +623,7 @@ impl DeskApp {
 
     /// Back to the signed-in start screen (or the page, while not signed in).
     fn go_home(&mut self) {
+        self.leave_google_archive("");
         self.web_requested = false;
         self.view = View::Home;
         self.signal.send(Command::Open(None));
@@ -817,7 +848,8 @@ impl DeskApp {
                 self.focus_compose = true;
                 self.signal.send(Command::Open(None));
                 if combined::safe_id(&row.key) {
-                    if let Some(wv) = &self.webview {
+                    if self.leave_google_archive(&format!("/{}", row.key)) {
+                    } else if let Some(wv) = &self.webview {
                         // Open it on the page (out of sight), which then reports its messages:
                         // click the conversation there (instant), or go to its address.
                         let id = &row.key;
@@ -835,6 +867,7 @@ impl DeskApp {
             }
             Source::Signal => {
                 // Clicking the open chat again also clears an unread mark set from its menu.
+                self.leave_google_archive("");
                 let same = self.view == View::SignalChat(row.key.clone());
                 self.web_requested = false;
                 if !same {
@@ -948,10 +981,11 @@ impl DeskApp {
                 }
                 let Some(wv) = &self.webview else { return };
                 let _ = wv.evaluate_script(&format!("window.__smsDeskAction&&window.__smsDeskAction('{key}','{act}')"));
+                // The page works out of sight; it is shown only if Google asks a question.
+                self.google_action = Some(PageAction {
+                    key, act, started: Instant::now(), back: self.view.clone(), asking: false,
+                });
                 self.notice(format!("{}…", google_action_words(act)));
-                // Show the page: a hidden page runs its timers slowly, and Google asks before
-                // deleting or blocking, so its question must be visible.
-                self.show_web();
             }
             RowAction::SignalDelete => self.confirm_delete = Some((key, row.name.clone())),
             RowAction::SignalArchive(on) => {
@@ -968,6 +1002,73 @@ impl DeskApp {
             }
             RowAction::SignalUnread(on) => self.signal.send(Command::MarkUnread { key, on }),
         }
+    }
+
+    fn page_action_report(&mut self, state: &str, text: &str) {
+        let Some(mut action) = self.google_action.take() else { return };
+        let removes = matches!(action.act, "archive" | "block" | "trash");
+        let was_open = action.back == View::GoogleChat(action.key.clone());
+        // Only steer the view if the person hasn't gone somewhere else meanwhile.
+        let here = self.view == View::Web || self.view == action.back;
+        let open_now = self.view == View::GoogleChat(action.key.clone());
+        match state {
+            "ask" => {
+                action.asking = true;
+                self.google_action = Some(action);
+                self.show_web();
+            }
+            // Google's question was answered: the chat went ("done") or stayed ("kept").
+            "done" | "kept" => {
+                if self.view == View::Web {
+                    self.web_requested = false;
+                    if state == "done" && removes && was_open {
+                        self.go_home();
+                    } else {
+                        self.view = action.back;
+                    }
+                }
+            }
+            "ok" => {
+                if removes && open_now {
+                    self.go_home();
+                }
+                self.notice(format!("Google Messages: {text}."));
+            }
+            _ if here => {
+                // Don't leave the person stuck: show Google's own list so its menu can be used.
+                self.page_list_shown = true;
+                self.show_web();
+                self.notice(format!(
+                    "That couldn't be confirmed ({text}). Google's own chat list is showing now; check this chat there."
+                ));
+            }
+            _ => self.notice(format!("Google Messages couldn't confirm that ({text}).")),
+        }
+    }
+
+    /// Google's archived chats are only listed by its own page.
+    fn open_google_archive(&mut self) {
+        self.show_web();
+        self.page_list_shown = true;
+        // The page's list is not the inbox now, so the app keeps the one it has.
+        self.shared.lock().unwrap().viewing_archive = true;
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script("window.__smsDeskArchived&&window.__smsDeskArchived()");
+        }
+    }
+
+    /// Returns the page to the inbox (at `path` under it) if it was showing archived chats.
+    fn leave_google_archive(&mut self, path: &str) -> bool {
+        if !std::mem::take(&mut self.shared.lock().unwrap().viewing_archive) {
+            return false;
+        }
+        self.page_list_shown = false;
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script(&format!(
+                "location.href='https://messages.google.com/web/conversations{path}'"
+            ));
+        }
+        true
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -1074,6 +1175,10 @@ impl DeskApp {
                     self.page_list_shown = true;
                 }
                 if connected && ui.add(ghost("Back to chats")).clicked() {
+                    if self.leave_google_archive("") {
+                        self.go_home();
+                        return;
+                    }
                     self.page_list_shown = false;
                     self.web_requested = false;
                     match self.open_google_id() {
@@ -1198,6 +1303,7 @@ impl DeskApp {
         let open_menu = std::mem::take(&mut self.open_sample_menu);
         let mut clicked: Option<Row> = None;
         let mut action: Option<(Row, RowAction)> = None;
+        let mut open_archive = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let mut shown = 0;
@@ -1251,6 +1357,14 @@ impl DeskApp {
                 }
             }
 
+            if filter != ChatFilter::Service(Source::Signal) && self.is_on(Source::Messages) && self.messages_connected() {
+                ui.add_space(8.0);
+                let label = egui::RichText::new("▶  Archived Messages chats").size(12.5).color(ui.visuals().weak_text_color());
+                if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                    open_archive = true;
+                }
+            }
+
             ui.add_space(10.0);
             if shown == 0 && archived_count == 0 && (!needle.is_empty() || filter != ChatFilter::All) {
                 hint(ui, if filter == ChatFilter::Unread && needle.is_empty() { "No unread chats." } else { "No matching chats." });
@@ -1278,6 +1392,9 @@ impl DeskApp {
                 _ => {}
             }
         });
+        if open_archive {
+            self.open_google_archive();
+        }
         if let Some(row) = clicked {
             self.open_row(&row);
         }
@@ -1569,7 +1686,7 @@ impl DeskApp {
         }
         let rect = ui.available_rect_before_wrap();
         let pal = self.palette(ui.ctx());
-        let (name, group, messages, notice, ready, loaded) = {
+        let (name, group, mut messages, notice, ready, loaded) = {
             let s = self.signal.lock();
             let chat = s.chats.iter().find(|c| c.key == key);
             (
@@ -1581,6 +1698,15 @@ impl DeskApp {
                 s.open.as_deref() == Some(key),
             )
         };
+        if loaded {
+            self.signal_seen.retain(|(k, _)| k != key);
+            self.signal_seen.push((key.to_owned(), messages.clone()));
+            if self.signal_seen.len() > 8 {
+                self.signal_seen.remove(0);
+            }
+        } else if let Some((_, seen)) = self.signal_seen.iter().find(|(k, _)| k == key) {
+            messages = seen.clone();
+        }
         let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
         let what = match (group, ready) {
             (true, true) => "Signal group · end-to-end encrypted",
@@ -1689,7 +1815,20 @@ impl DeskApp {
                 .filter(|c| c.id == id && (self.sample_google || page_id.as_deref() == Some(id)));
             (name.unwrap_or_else(|| "Text messages".to_owned()), conv)
         };
+        // Only what the page is showing now counts for sending; an earlier reading is for display.
         let readable = conv.as_ref().is_some_and(|c| c.found);
+        let has_messages = |c: &combined::GoogleConv| c.items.iter().any(|i| !i.divider);
+        let shown = match &conv {
+            Some(c) if has_messages(c) => {
+                self.google_seen.retain(|s| s.id != c.id);
+                self.google_seen.push(c.clone());
+                if self.google_seen.len() > 8 {
+                    self.google_seen.remove(0);
+                }
+                conv.clone()
+            }
+            _ => self.google_seen.iter().find(|s| s.id == id).cloned().or_else(|| conv.clone()),
+        };
         let ready = connected && readable;
         let group = conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.outgoing && !i.sender.is_empty()));
 
@@ -1725,7 +1864,13 @@ impl DeskApp {
                     } else {
                         "Loading…"
                     };
-                    let Some(c) = &conv else {
+                    // A quick read needs no "Loading…" flashed up first.
+                    let quiet = Duration::from_millis(400);
+                    if elapsed < quiet && !shown.as_ref().is_some_and(&has_messages) {
+                        ui.ctx().request_repaint_after(quiet - elapsed);
+                        return;
+                    }
+                    let Some(c) = &shown else {
                         hint(ui, waiting);
                         return;
                     };
@@ -2497,17 +2642,19 @@ impl eframe::App for DeskApp {
 
         // How a chat-menu action on the Google page went.
         let result = self.shared.lock().unwrap().action_result.take();
-        if let Some((ok, _act, text)) = result {
-            if ok {
-                self.notice(format!("Google Messages: {text}."));
+        if let Some((state, _act, text)) = result {
+            self.page_action_report(&state, &text);
+        }
+        if let Some(a) = self.google_action.as_ref().filter(|a| !a.asking) {
+            if a.started.elapsed() > Duration::from_secs(15) {
+                self.page_action_report("fail", "no answer from the page");
             } else {
-                // Don't leave the person stuck: show Google's own list so its menu can be used.
-                self.page_list_shown = true;
-                self.show_web();
-                self.notice(format!(
-                    "That couldn't be done from here ({text}). Google's own chat list is showing now; use its menu for this chat."
-                ));
+                ctx.request_repaint_after(Duration::from_secs(1));
             }
+        }
+        let archive = self.shared.lock().unwrap().archive_result.take();
+        if archive == Some(false) {
+            self.notice("Google's Archived list couldn't be opened from here. Use the menu at the top of its list.");
         }
 
         // Real typing couldn't be used: send it the old way (whose result comes back as usual).
@@ -2628,37 +2775,31 @@ impl eframe::App for DeskApp {
             self.last_bounds = Some(px);
         }
         let resized = self.last_bounds != Some(px);
-        if resized && !matches!(self.view, View::GoogleChat(_)) {
-            if let Some(wv) = &self.webview {
-                let _ = wv.set_bounds(web_bounds(px));
-            }
-        }
         self.last_bounds = Some(px);
         // Where the page goes: in the main area when it's what's showing, out of sight (but
-        // still running, so its open chat keeps being read and stays marked read) behind a
-        // Google chat drawn by the app, and hidden otherwise. (The page is a window of its own
-        // that would cover the Settings dialog, so it steps aside while that's open.)
+        // still running, so its open chat keeps being read and stays marked read, and chat
+        // actions can work its menus) behind the app's own screens, and hidden otherwise.
+        // (The page is a window of its own that would cover the Settings dialog, so it steps
+        // aside while that's open.)
         let mode: u8 = match self.view {
             View::Web if self.page_ready(&ctx) && self.settings_tab.is_none()
                 && !matches!(self.setup, Some(Setup::Checking | Setup::Choose | Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
+            _ if self.google_action.is_some() => 2,
             _ => 0,
         };
         if let Some(wv) = &self.webview {
-            if mode == 2 {
-                // Off the window's left edge, the same size, so the page lays out as normal.
-                let off = web_bounds([-(px[2] + 200), px[1], px[2], px[3]]);
-                if self.web_mode != 2 || resized {
-                    let _ = wv.set_bounds(off);
-                }
-            } else if self.web_mode == 2 {
-                let _ = wv.set_bounds(web_bounds(px));
+            if mode != self.web_mode && self.web_mode == 1 {
+                // Take the keyboard away from the page before it leaves.
+                let _ = wv.focus_parent();
+            }
+            // A page being hidden stays where it is: moving it first would flash it on screen.
+            if mode != 0 && (mode != self.web_mode || resized) {
+                // Out of sight is off the window's left edge at the same size, so it lays out as normal.
+                let place = if mode == 2 { [-(px[2] + 200), px[1], px[2], px[3]] } else { px };
+                let _ = wv.set_bounds(web_bounds(place));
             }
             if mode != self.web_mode {
-                if self.web_mode == 1 {
-                    // Take the keyboard away from the page before it leaves.
-                    let _ = wv.focus_parent();
-                }
                 #[cfg(target_os = "linux")]
                 wv.set_background(mode == 2);
                 let _ = wv.set_visible(mode != 0);
@@ -2700,6 +2841,21 @@ impl eframe::App for DeskApp {
                 self.google_notice = Some("Send unconfirmed. Check Google's page before retrying.".into());
                 if let Some(d) = &mut self.image_draft { d.sending = None; }
             }
+        }
+        // A chat's first layout starts at its top: lay it out again before it is drawn.
+        let filled = match &self.view {
+            View::SignalChat(key) => self.signal.lock().open.as_deref() == Some(key.as_str()),
+            View::GoogleChat(id) => {
+                let open = self.sample_google || self.open_google_id().as_deref() == Some(id.as_str());
+                let s = self.shared.lock().unwrap();
+                (open && s.google_conv.as_ref().is_some_and(|(c, _)| c.id == *id))
+                    || self.google_seen.iter().any(|c| c.id == *id)
+            }
+            _ => false,
+        };
+        if self.drawn.as_ref() != Some(&(self.view.clone(), filled)) {
+            self.drawn = Some((self.view.clone(), filled));
+            ctx.request_discard("chat changed");
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.view.clone() {
             View::Web => {
@@ -3464,7 +3620,7 @@ fn bubble(
                         }
                     }
                     if !hide_label && !m.text.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(&m.text).size(text_size).color(color)).wrap());
+                        message_text(ui, &m.text, text_size, color);
                     }
                     if !matches!(link, LinkView::None) {
                         ui.add_space(4.0);
@@ -3609,6 +3765,78 @@ enum LinkView {
 
 /// The link preview for a message: the fetched one, else the one the message came with (Signal),
 /// fetching it for links the person sent and offering it for links others sent.
+/// A message's text, with its web links underlined and opening in the browser.
+fn message_text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    let links = linkpreview::links(text);
+    if links.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(text).size(size).color(color)).wrap());
+        return;
+    }
+    let plain = egui::TextFormat::simple(FontId::proportional(size), color);
+    let mut linked = plain.clone();
+    linked.underline = egui::Stroke::new(1.0, color);
+    let mut job = egui::text::LayoutJob::default();
+    let mut at = 0;
+    for (range, _) in &links {
+        job.append(&text[at..range.start], 0.0, plain.clone());
+        job.append(&text[range.clone()], 0.0, linked.clone());
+        at = range.end;
+    }
+    job.append(&text[at..], 0.0, plain);
+    let (pos, galley, response) = egui::Label::new(job).wrap().sense(egui::Sense::click()).layout_in_ui(ui);
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui, &response, pos, galley.clone(), color, egui::Stroke::NONE,
+    );
+    let Some(pointer) = response.hover_pos() else { return };
+    let Some(byte) = byte_under(&galley, text, (pointer - pos).to_pos2()) else { return };
+    if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&byte)) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            crate::shell::open_in_browser(url);
+        }
+        response.on_hover_text(url);
+    }
+}
+
+/// The character (as a byte offset) drawn at `at`, not merely the nearest one.
+fn byte_under(galley: &egui::Galley, text: &str, at: Pos2) -> Option<usize> {
+    let mut chars = 0;
+    let mut under = None;
+    for row in &galley.rows {
+        for glyph in &row.row.glyphs {
+            if glyph.logical_rect().translate(row.pos.to_vec2()).contains(at) {
+                under = Some(chars);
+            }
+            chars += 1;
+        }
+        chars += usize::from(row.ends_with_newline);
+    }
+    under.and_then(|i| text.char_indices().nth(i)).map(|(byte, _)| byte)
+}
+
+#[test]
+fn a_link_is_hit_after_emoji_newlines_and_wrapping() {
+    let text = "Hi 👍\nsee https://example.com/a/very/long/path/that/has/to/wrap/onto/more/rows ok";
+    let ctx = egui::Context::default();
+    let mut found = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(14.0), Color32::WHITE, 120.0);
+        let galley = ui.painter().layout_job(job);
+        assert!(galley.rows.len() > 3);
+        for row in &galley.rows {
+            for glyph in &row.row.glyphs {
+                let at = glyph.logical_rect().translate(row.pos.to_vec2()).center();
+                if let Some(byte) = byte_under(&galley, text, at) {
+                    found.push((glyph.chr, text[byte..].chars().next().unwrap()));
+                }
+            }
+        }
+    });
+    output.textures_delta.clear();
+    assert!(found.len() > 40);
+    assert!(found.iter().all(|(drawn, hit)| drawn == hit), "{found:?}");
+}
+
 fn bubble_link(m: &signal::Message, previews: &Previews) -> LinkView {
     let carried = m.link.as_ref().filter(|l| linkpreview::allowed(&l.url));
     let Some(url) = carried.map(|l| l.url.clone()).or_else(|| linkpreview::first_url(&m.text)) else {
@@ -4001,7 +4229,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
                 item(false, false, "Hi! This is a reminder of your cleaning appointment on Thursday.", "4:12 PM", ""),
                 item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", ""),
                 item(true, false, "Today", "", ""),
-                item(false, false, "Done. Here is the map to our new office.", "8:02 AM", ""),
+                item(false, false, "Done 👍 Here is the map to our new office: https://example.com/maps/new-office/parking-and-entrance", "8:02 AM", ""),
                 item(false, false, "", "8:02 AM", "Photo"),
                 item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", ""),
                 answer,

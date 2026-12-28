@@ -8,4 +8,4 @@ Run `bash packaging/linux/test-install.sh "$PWD" el9` from `app/` and repeat wit
 
 ## macOS
 
-Apple silicon only. On a Mac with Rust, the Command Line Tools and protoc, run `bash app/tools/build-mac.sh`. It tests, builds and ad-hoc signs `app/dist/Grapevine.app` (private testing only; public downloads need a Developer ID and notarization). The build Mac is earth; see AIKB `personal/dev-environment/earth.md`.
+Apple silicon only. On a Mac with Rust, the Command Line Tools and protoc, run `bash app/tools/build-mac.sh`. It tests, builds and ad-hoc signs `app/dist/Grapevine.app`, then packages it as a `.dmg`, which is how the Mac app is distributed (private testing only; public downloads need a Developer ID and notarization). The build Mac is earth; see AIKB `personal/dev-environment/earth.md`.

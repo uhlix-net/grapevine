@@ -108,10 +108,14 @@ impl DeskApp {
                         if !self.is_on(source) {
                             continue;
                         }
-                        let text = if ready { label.to_owned() } else { format!("{label} (not connected)") };
+                        // Room on the left for the service's badge.
+                        let text = if ready { format!("         {label}") } else { format!("         {label} (not connected)") };
                         let button = egui::Button::new(egui::RichText::new(text).size(14.0))
                             .min_size(egui::vec2(380.0, 36.0));
-                        if ui.add_enabled(ready, button).clicked() {
+                        let response = ui.add_enabled(ready, button);
+                        let centre = egui::pos2(response.rect.left() + 20.0, response.rect.center().y);
+                        draw_badge(ui.painter(), centre, 11.0, source);
+                        if response.clicked() {
                             chose_source = Some(source);
                         }
                     }

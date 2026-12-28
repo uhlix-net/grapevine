@@ -121,6 +121,82 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     unread: /mark as unread/i, read: /mark as read/i };
   const report = (state, act, text) => { if (window.ipc) window.ipc.postMessage('action|' + state + '|' + act + '|' + clean(text)); };
   const dialogs = () => [...document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')];
+  // Google's new-chat screen: its contacts are read out, searched and chosen from the app.
+  const onNew = () => /\/conversations\/new\/?$/.test(location.pathname);
+  const contactRows = () => [...document.querySelectorAll('mw-contact-row, mws-contact-row, [data-e2e-contact-row], mw-contact-selector-button, mws-contact-selector-button')]
+    .filter(e => !e.parentElement.closest('mw-contact-row, mws-contact-row, [data-e2e-contact-row]'));
+  const contactOf = row => {
+    const lines = (row.innerText || '').split('\n').map(clean).filter(Boolean);
+    const number = lines.find(l => /\d{3}|@/.test(l) && /^[+\d\s().\-]+$|@/.test(l)) || '';
+    const name = pick(row, ['[data-e2e-contact-name]', '.contact-name', '.name', 'h3']) || lines.find(l => l !== number && l.length > 1) || number;
+    return [name, number];
+  };
+  const searchBox = () => document.querySelector('mw-new-conversation-container input, mws-new-conversation-container input, mw-contact-chips-input input, mws-contact-chips-input input, input[data-e2e-contact-input]');
+  const typeInto = (box, text) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(box, text);
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  let returnTo = '';
+  window.__smsDeskContacts = query => {
+    if (!window.ipc) return;
+    if (!onNew()) {
+      returnTo = convId();
+      const link = document.querySelector('a[href*="/conversations/new"]');
+      if (link) link.click(); else location.href = 'https://messages.google.com/web/conversations/new';
+      return;
+    }
+    const box = searchBox();
+    if (box && box.value !== query) return typeInto(box, query);
+    window.ipc.postMessage('contacts|' + contactRows().map(r => contactOf(r).join('\x1f')).join('\x1e'));
+  };
+  // Chooses the person (checked again by name and number, so a redrawn list can't open the
+  // wrong one), or a typed number, and reports the new chat's ID ('' when it didn't open).
+  window.__smsDeskStartChat = async (name, number) => {
+    const done = id => { if (window.ipc) window.ipc.postMessage('newchat|' + id); };
+    const opened = async () => { for (let i = 0; i < 30; i++) { if (convId()) return true; await sleep(100); } return false; };
+    try {
+      let target;
+      if (name) target = contactRows().find(r => { const c = contactOf(r); return c[0] === name && c[1] === number; });
+      else {
+        const box = searchBox();
+        if (!box) return done('');
+        if (box.value !== number) { typeInto(box, number); await sleep(500); }
+        const digits = s => s.replace(/\D/g, '');
+        target = contactRows().find(r => digits(contactOf(r)[1] || contactOf(r)[0]).endsWith(digits(number)));
+        if (!target) for (const t of ['keydown', 'keypress', 'keyup'])
+          box.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+      }
+      if (name && !target) return done('');
+      const clickable = target && (target.querySelector('button, a, [role="button"], [role="option"]') || target);
+      if (clickable) clickable.click();
+      if (await opened()) return done(convId());
+      // One real click, where the app can give one.
+      if (clickable) {
+        clickable.scrollIntoView({ block: 'nearest' });
+        const r = clickable.getBoundingClientRect();
+        window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+        if (await opened()) return done(convId());
+      }
+      done('');
+    } catch (e) { done(''); }
+  };
+  window.__smsDeskLeaveNew = () => {
+    if (!onNew()) return;
+    const back = returnTo && anchorFor(returnTo);
+    if (back) back.click(); else history.back();
+  };
+  // The layout of the page for fixing the selectors above: names of tags, classes and
+  // attributes only, never text or attribute values.
+  window.__smsDeskDump = () => {
+    const out = [];
+    const walk = (e, depth) => {
+      if (out.length > 1500 || depth > 30 || /^(SCRIPT|STYLE|SVG|PATH)$/i.test(e.tagName)) return;
+      out.push(' '.repeat(depth) + e.tagName.toLowerCase() + ' [' + e.getAttributeNames().join(' ') + ']');
+      for (const c of e.children) walk(c, depth + 1);
+    };
+    walk(document.body, 0);
+    if (window.ipc) window.ipc.postMessage('dump|' + location.pathname.replace(/\/[A-Za-z0-9_-]{6,}$/, '/ID') + '\n' + out.join('\n'));
+  };
   // Opens the list of archived chats from the page's main menu.
   window.__smsDeskArchived = async () => {
     const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
@@ -907,6 +983,9 @@ pub struct Args {
     pub sample_google: bool,
     /// `--show-photo` (with `--sample-chats`): open the sample picture large.
     pub show_photo: bool,
+    /// `--show-new-chat` / `--show-contacts` (with `--sample-chats`): the New chat picker.
+    pub show_new_chat: bool,
+    pub show_contacts: bool,
     /// Open a Settings tab at startup for screenshot checks.
     pub settings_tab: Option<SettingsTab>,
 }
@@ -1046,6 +1125,8 @@ fn main() {
         theme: arg_after(&args, "--theme"),
         sample_google: args.iter().any(|a| a == "--sample-google"),
         show_photo: args.iter().any(|a| a == "--show-photo"),
+        show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
+        show_contacts: args.iter().any(|a| a == "--show-contacts"),
         settings_tab: if args.iter().any(|a| a == "--show-about") {
             Some(SettingsTab::About)
         } else if args.iter().any(|a| a == "--show-options") {

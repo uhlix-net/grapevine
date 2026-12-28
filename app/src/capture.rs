@@ -79,5 +79,5 @@ fn grab(frame: &eframe::Frame) -> Result<(u32, u32, Vec<u8>), String> {
 
 #[cfg(not(windows))]
 fn grab(_frame: &eframe::Frame) -> Result<(u32, u32, Vec<u8>), String> {
-    Err("screenshots are only supported on Windows".into())
+    Err("screenshots of the window aren't supported on this system yet".into())
 }

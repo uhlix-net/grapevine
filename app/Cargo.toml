@@ -65,6 +65,17 @@ x11 = { version = "2", features = ["xlib"] }
 gtk = "0.19"
 webkit2gtk = { version = "3", features = ["v2_38"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts"] }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+# The Signal database key is kept in the login Keychain.
+security-framework = "3"
+# Google's Send button ignores scripted clicks, so the app clicks the web view itself.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSProcessInfo"] }
+# Maps the large system emoji font instead of loading it.
+memmap2 = "0.9"
+
 # Signal's database layer: the SQLCipher build presage is tested with.
 [patch.crates-io]
 libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b3354c9194700d08aa070f70a131a470e7dc" }

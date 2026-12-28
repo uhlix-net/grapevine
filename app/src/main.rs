@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod capture;
 #[cfg(windows)]
 mod cdp;
@@ -547,7 +547,12 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           pendingPhoto = pending;
           window.addEventListener('click', guard, true);
           setTimeout(pending.cancel, 2000);
-          return 'at:' + x + ',' + y;
+          if (!window.__grapevineNativeClick) return 'at:' + x + ',' + y;
+          window.ipc.postMessage('click|' + x + ',' + y);
+          for (let k = 0; k < 15 && !pending.clicked; k++) await sleep(100);
+          const result = await window.__smsDeskPhotoResult(token);
+          if (result !== 'sent') post(false, result === 'missed' ? "The Send button moved. " + checkPage : 'Send unconfirmed. ' + checkPage);
+          return;
         }
         const button = target?.button || findSendButtons(box).find(b => root.contains(b));
         if (!button) continue;
@@ -698,6 +703,21 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (undoOverlay()) { tried.push('(it opened a dialog)'); return false; }
         return waitSent(ms);
       };
+      // Where Google ignores scripted input and the app can click for real (macOS): one
+      // click and no retries, so a message is never sent twice.
+      if (window.__grapevineNativeClick) {
+        const button = btns[0];
+        if (!button) return post(false, 'no Send button was found');
+        const r = button.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const at = document.elementFromPoint(x, y);
+        if (!at || !button.contains(at)) return post(false, 'the Send button is covered on the page');
+        let arrived = 'no click arrived';
+        button.addEventListener('click', e => { arrived = e.isTrusted ? 'a real click arrived' : 'a scripted click arrived'; },
+          { once: true, capture: true });
+        window.ipc.postMessage('click|' + x + ',' + y);
+        if (await waitSent(8000)) return post(true, '');
+        return post(false, 'unconfirmed, ' + arrived + '; check the Google draft before retrying');
+      }
       // 1. The box's Send button.
       if (btns[0] && await press(btns[0], 3000)) return post(true, '');
       // 2. Enter in the box, as when typing on the page.
@@ -924,7 +944,15 @@ pub fn app_folder() -> PathBuf {
                 APP_NAME,
                 OLD_APP_NAME,
             );
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let (base, new, old) = (
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("Library/Application Support"))
+                    .unwrap_or_else(std::env::temp_dir),
+                "Grapevine",
+                "SMS Desk",
+            );
+            #[cfg(not(any(windows, target_os = "macos")))]
             let (base, new, old) = (
                 std::env::var_os("XDG_DATA_HOME")
                     .map(PathBuf::from)
@@ -1027,11 +1055,11 @@ fn main() {
         },
     };
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let code = desktop::run(parsed);
     #[cfg(target_os = "linux")]
     let code = linux::run(parsed);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let code = {
         let _ = parsed;
         eprintln!("{APP_NAME} runs on Windows and Linux.");

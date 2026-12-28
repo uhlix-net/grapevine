@@ -11,10 +11,12 @@ use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
 #[cfg(target_os = "linux")]
 use crate::linux::{self as capture, WebView, PageLoadEvent};
 #[cfg(windows)]
-use crate::{capture, cdp};
-#[cfg(windows)]
+use crate::cdp;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::capture;
+#[cfg(any(windows, target_os = "macos"))]
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
 use crate::combined::{self, ChatFilter, GoogleChat, GoogleConv, GoogleItem, Row, Source};
@@ -43,7 +45,7 @@ const EMOJI: &[(&str, &str)] = &[
 /// One tap reactions on a Signal message.
 const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn web_bounds(px: [i32; 4]) -> wry::Rect {
     wry::Rect {
         position: PhysicalPosition::new(px[0], px[1]).into(),
@@ -53,6 +55,31 @@ fn web_bounds(px: [i32; 4]) -> wry::Rect {
 
 #[cfg(target_os = "linux")]
 fn web_bounds(px: [i32; 4]) -> [i32; 4] { px }
+
+/// A real left click at a point of the web view (in its own points). It goes straight to the
+/// view, which works while the page is out of sight.
+#[cfg(target_os = "macos")]
+fn mac_click(webview: &WebView, x: f64, y: f64) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSProcessInfo};
+    use wry::WebViewExtMacOS;
+    let view = webview.webview();
+    let Some(window) = view.window() else { return };
+    let y = if view.isFlipped() { y } else { view.bounds().size.height - y };
+    let at = view.convertPoint_toView(NSPoint::new(x, y), None);
+    for (kind, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at, NSEventModifierFlags::empty(), NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(), None, 0, 1, pressure,
+        );
+        let Some(event) = event else { return };
+        if kind == NSEventType::LeftMouseDown {
+            view.mouseDown(&event);
+        } else {
+            view.mouseUp(&event);
+        }
+    }
+}
 
 /// A chat-menu action being run on Google's page.
 struct PageAction {
@@ -104,6 +131,9 @@ struct Shared {
     google_conv: Option<(GoogleConv, Instant)>,
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
+    /// Where the page asks for a real click (CSS pixels), while sending.
+    #[cfg(target_os = "macos")]
+    click_at: Option<(f64, f64)>,
     photo_result: Option<(u64, bool, String)>,
     /// A full-size picture the page sent back: (viewer token, base64).
     full_photo: Option<(u64, String)>,
@@ -173,7 +203,7 @@ struct ImageDraft {
 
 struct DeskApp {
     shared: Arc<Mutex<Shared>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     web_context: WebContext,
     sample_chats: bool,
     webview: Option<WebView>,
@@ -344,7 +374,7 @@ impl DeskApp {
         }
         Self {
             shared,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             web_context: WebContext::new(Some(crate::data_dir(screenshot.is_some()))),
             sample_chats,
             webview: None,
@@ -419,7 +449,7 @@ impl DeskApp {
 
     fn create_webview(&mut self, frame: &eframe::Frame, ctx: &egui::Context, px: [i32; 4]) {
         let dark = self.palette(ctx).dark;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let bg = if dark { (32, 33, 36, 255) } else { (255, 255, 255, 255) };
 
         let s_load = self.shared.clone();
@@ -474,6 +504,14 @@ impl DeskApp {
                 if let Some((token, data)) = rest.split_once('|') {
                     if let (Ok(token), true, Ok(mut s)) = (token.parse(), data.len() <= 8 << 20, s_ipc.lock()) {
                         s.full_photo = Some((token, data.to_owned()));
+                    }
+                    c_ipc.request_repaint();
+                }
+            } else if let Some(_at) = body.strip_prefix("click|") {
+                #[cfg(target_os = "macos")]
+                if let Some((x, y)) = _at.split_once(',') {
+                    if let (Ok(x), Ok(y), Ok(mut s)) = (x.parse(), y.parse(), s_ipc.lock()) {
+                        s.click_at = Some((x, y));
                     }
                     c_ipc.request_repaint();
                 }
@@ -534,17 +572,11 @@ impl DeskApp {
         #[cfg(target_os = "linux")]
         let result = WebView::new(frame, px, crate::data_dir(self.screenshot.is_some()), &start_url,
             dark, STATUS_SCRIPT, ipc, load, title_changed);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let result = {
+            #[cfg(windows)]
             use wry::WebViewBuilderExtWindows;
             let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
-                // The page spends most of its time out of sight now (its chats are drawn by the
-                // app), so keep its timers and updates at full speed while it's hidden. wry's own
-                // default switches are kept alongside.
-                .with_additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
-                     --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
-                )
                 .with_url(start_url)
                 .with_bounds(web_bounds(px))
                 // Shown once the page has hidden its own chat list (see `page_ready`).
@@ -556,7 +588,11 @@ impl DeskApp {
                 // A tiny watcher inside the page reports whether the conversation list is showing
                 // and which conversations it lists; Google Messages switches screens without
                 // reloading, so the address alone can't be trusted.
-                .with_initialization_script(STATUS_SCRIPT)
+                .with_initialization_script(if cfg!(target_os = "macos") {
+                    format!("window.__grapevineNativeClick = true;\n{STATUS_SCRIPT}")
+                } else {
+                    STATUS_SCRIPT.to_owned()
+                })
                 .with_ipc_handler(move |req| ipc(req.body()))
                 .with_on_page_load_handler(load)
                 .with_document_title_changed_handler(title_changed)
@@ -570,6 +606,22 @@ impl DeskApp {
                     PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
                     _ => PermissionResponse::Default,
                 });
+
+            // The page spends most of its time out of sight now (its chats are drawn by the
+            // app), so keep its timers and updates at full speed while it's hidden. wry's own
+            // default switches are kept alongside.
+            #[cfg(windows)]
+            let builder = builder.with_additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+                 --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            );
+            // The same for WebKit (macOS 14 and later). Google expects a Safari browser, and a
+            // check run must not touch the person's pairing.
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
+                .with_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
+                .with_incognito(self.screenshot.is_some());
 
             builder.build_as_child(frame)
         };
@@ -668,7 +720,7 @@ impl DeskApp {
             Source::Messages => {
                 if let Some(wv) = &self.webview {
                     let _ = wv.clear_all_browsing_data();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     let _ = wv.load_url(crate::HOME_URL);
                 }
                 self.fresh_shared();
@@ -938,13 +990,13 @@ impl DeskApp {
     fn sync_web_theme(&mut self, ctx: &egui::Context) {
         let dark = self.palette(ctx).dark;
         if self.web_theme_sent != Some(dark) {
-            if let Some(wv) = &self.webview {
+            if let Some(_wv) = &self.webview {
                 #[cfg(target_os = "linux")]
-                wv.set_dark(dark);
+                _wv.set_dark(dark);
                 #[cfg(windows)]
                 use wry::WebViewExtWindows;
                 #[cfg(windows)]
-                let _ = wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
+                let _ = _wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
                 self.web_theme_sent = Some(dark);
             }
         }
@@ -1989,10 +2041,11 @@ impl DeskApp {
             if let Some(draft) = &self.image_draft {
                 if let Some(wv) = &self.webview {
                     self.google_notice = None;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(not(windows))]
                     {
                         let reply = self.reply_to.as_ref().map(|r| (r.key.as_str(), r.from_end, r.text.as_str()));
-                        wv.evaluate_script(&draft.file.google_script(id, &text, reply, self.photo_token));
+                        let script = draft.file.google_script(id, &text, reply, self.photo_token);
+                        let _ = wv.evaluate_script(&script);
                     }
                     #[cfg(windows)]
                     {
@@ -2031,8 +2084,8 @@ impl DeskApp {
                     s.send_result = None;
                     s.send_fallback = None;
                 }
-                #[cfg(target_os = "linux")]
-                wv.evaluate_script(&old);
+                #[cfg(not(windows))]
+                let _ = wv.evaluate_script(&old);
                 #[cfg(windows)]
                 {
                     self.google_fallback = Some((old, plain));
@@ -2435,6 +2488,8 @@ impl DeskApp {
             ui.add_space(ui.available_height() * 0.25);
             draw_logo(ui, 56.0);
             ui.add_space(12.0);
+            #[cfg(target_os = "macos")]
+            ui.heading("The macOS web engine couldn't start Google Messages");
             #[cfg(target_os = "linux")]
             ui.heading("WebKitGTK couldn’t start Google Messages");
             #[cfg(windows)]
@@ -2662,6 +2717,18 @@ impl eframe::App for DeskApp {
         if let (Some(reply_opened), Some((old, plain))) = (fallback, self.google_fallback.take()) {
             if let Some(wv) = &self.webview {
                 let _ = wv.evaluate_script(if reply_opened { &plain } else { &old });
+            }
+        }
+
+        // Only ever click while something the person chose to send is waiting.
+        #[cfg(target_os = "macos")]
+        {
+            let at = self.shared.lock().unwrap().click_at.take();
+            let sending = self.google_sending.is_some()
+                || self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
+            if let (Some((x, y)), true, Some(wv)) = (at, sending, &self.webview) {
+                mac_click(wv, x * self.zoom(), y * self.zoom());
+                let _ = wv.focus_parent();
             }
         }
 
@@ -4166,7 +4233,7 @@ fn signal_dir() -> PathBuf {
 /// and only when the person confirmed it in Settings.
 fn forget_signal_folder() {
     let dir = signal_dir();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     signal::secret::forget(&dir);
     let aside = dir.with_file_name(format!("Signal-reset-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let target = if std::fs::rename(&dir, &aside).is_ok() { aside } else { dir };
@@ -4338,6 +4405,73 @@ fn use_windows_fonts(ctx: &egui::Context) {
     }
 }
 
+/// Helvetica Neue for text and Apple's colour emoji, with the built-in fonts behind them.
+#[cfg(target_os = "macos")]
+fn mac_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut add = |name: &str, path: &str, index: u32| {
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        // Mapped, not read: the emoji font is very large. System fonts don't change while we
+        // run, and the mapping lives as long as the program.
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return false };
+        let mut data = egui::FontData::from_static(Box::leak(Box::new(map)));
+        data.index = index;
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        true
+    };
+    let text = "/System/Library/Fonts/HelveticaNeue.ttc";
+    let ui = add("ui", text, 0);
+    let strong = add("strong", text, 1);
+    let emoji = add("emoji", "/System/Library/Fonts/Apple Color Emoji.ttc", 0);
+    let family = |first: &str, has_first: bool| {
+        let mut list = Vec::new();
+        if has_first {
+            list.push(first.to_owned());
+        }
+        if emoji {
+            list.push("emoji".to_owned());
+        }
+        list.extend(builtin.iter().cloned());
+        list
+    };
+    let (regular, bold) = (family("ui", ui), family("strong", strong));
+    fonts.families.insert(FontFamily::Proportional, regular);
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    if emoji {
+        fonts.families.entry(FontFamily::Monospace).or_default().push("emoji".to_owned());
+    }
+    fonts
+}
+
+#[cfg(target_os = "macos")]
+fn use_mac_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(mac_fonts());
+    BOLD_FONT.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_emoji_are_drawn_in_colour_and_letters_are_not() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(mac_fonts());
+    let mut drawn = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for family in [FontFamily::Proportional, FontFamily::Name("bold".into())] {
+            let galley = ui.painter().layout_no_wrap("A1😀👍🙏😂".into(), FontId::new(32.0, family), Color32::WHITE);
+            drawn.push(galley.rows[0].row.glyphs.iter().map(|g| (g.chr, g.is_color, g.uv_rect.min)).collect::<Vec<_>>());
+        }
+    });
+    output.textures_delta.clear();
+    for glyphs in drawn {
+        for (chr, colour, _) in &glyphs {
+            assert_eq!(*colour, !chr.is_ascii(), "{glyphs:?}");
+        }
+        let places: std::collections::HashSet<_> = glyphs.iter().map(|g| g.2).collect();
+        assert_eq!(places.len(), glyphs.len(), "each character has its own picture: {glyphs:?}");
+    }
+}
+
 // The windowing backend sets ICON_SMALL. Supply ICON_BIG explicitly for the taskbar.
 #[cfg(windows)]
 fn set_taskbar_icon(cc: &eframe::CreationContext<'_>) {
@@ -4378,6 +4512,8 @@ pub fn run(args: Args) -> i32 {
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]
             crate::linux::fonts(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            use_mac_fonts(&cc.egui_ctx);
             #[cfg(windows)]
             {
                 use_windows_fonts(&cc.egui_ctx);

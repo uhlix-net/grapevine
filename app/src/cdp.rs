@@ -232,6 +232,11 @@ fn mouse_click(core: &ICoreWebView2, x: f64, y: f64, done: impl FnOnce() + 'stat
     });
 }
 
+/// One real click at a point of the page.
+pub fn click(core: &ICoreWebView2, x: f64, y: f64) {
+    mouse_click(core, x, y, || {});
+}
+
 /// For `--screenshot` runs: whether the DevTools protocol answers in this WebView2 at all
 /// (no page or message is involved). Prints one line.
 pub fn plumbing_check(core: &ICoreWebView2) {

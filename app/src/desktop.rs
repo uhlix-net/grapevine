@@ -1,6 +1,8 @@
 //! Shared native desktop UI for Google Messages and Signal.
 
+mod newchat;
 mod setup;
+use newchat::Picker;
 use setup::Setup;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +123,12 @@ struct Shared {
     action_result: Option<(String, String, String)>,
     /// The page is listing archived chats, so its list is not the inbox.
     viewing_archive: bool,
+    /// Contacts listed on Google's new-chat screen.
+    contacts: Vec<newchat::Contact>,
+    /// A chat started there: its ID, or empty when it couldn't be.
+    new_chat: Option<String>,
+    /// Where the page wants a real click to start it.
+    new_chat_click: Option<(f64, f64)>,
     /// Whether the page's Archived list could be opened.
     archive_result: Option<bool>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
@@ -234,6 +242,10 @@ struct DeskApp {
     show_archived: bool,
     drawn: Option<(View, bool)>,
     google_action: Option<PageAction>,
+    picker: Option<Picker>,
+    /// The name of the person just chosen, and the Google chat started with them.
+    picked_name: Option<String>,
+    new_chat_id: Option<(String, String)>,
     /// Recently shown chats' messages, drawn while a chat is being read again.
     signal_seen: Vec<(String, Vec<signal::Message>)>,
     google_seen: Vec<combined::GoogleConv>,
@@ -298,7 +310,7 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_photo, settings_tab, show_setup } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
             args;
         let sample_google = sample_google && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
@@ -366,6 +378,17 @@ impl DeskApp {
                 compose = format!("Here's the parking info: {SAMPLE_LINK_2}");
             }
         }
+        let mut picker = (sample_chats && show_new_chat).then_some(Picker::Platform);
+        if sample_chats && show_contacts {
+            let people = [("Alex Rivera", "+1 555 0101"), ("Dentist office", "+1 555 0142"), ("Jordan", "+1 555 0177")];
+            let list: Vec<newchat::Contact> = people.iter().map(|(n, p)| (format!("c:{n}"), (*n).into(), (*p).into())).collect();
+            signal.lock().contacts = list.clone();
+            shared.lock().unwrap().contacts = list.into_iter().map(|(_, n, p)| (String::new(), n, p)).collect();
+            picker = Some(Picker::Contacts {
+                source: if sample_google { Source::Messages } else { Source::Signal },
+                query: String::new(), asked: Instant::now(), opened: Instant::now(), starting: false,
+            });
+        }
         if link_check {
             // Only ever in the throwaway check folder: linking first clears that folder's
             // Signal registration.
@@ -401,6 +424,9 @@ impl DeskApp {
             show_archived: false,
             drawn: None,
             google_action: None,
+            picker,
+            picked_name: None,
+            new_chat_id: None,
             signal_seen: Vec::new(),
             google_seen: Vec::new(),
             list_notice: None,
@@ -474,9 +500,29 @@ impl DeskApp {
                     }
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("contacts|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.contacts = newchat::parse_contacts(rest);
+                }
+                c_ipc.request_repaint();
+            } else if let Some(at) = body.strip_prefix("newclick|") {
+                if let Some((Ok(x), Ok(y))) = at.split_once(',').map(|(x, y)| (x.parse(), y.parse())) {
+                    s_ipc.lock().unwrap().new_chat_click = Some((x, y));
+                    c_ipc.request_repaint();
+                }
+            } else if let Some(rest) = body.strip_prefix("newchat|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.new_chat = Some(rest.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
+                }
+                c_ipc.request_repaint();
+            } else if let Some(layout) = body.strip_prefix("dump|") {
+                // Tag, class and attribute names only: no names, numbers or messages.
+                let _ = std::fs::write(crate::app_folder().join("newchat-layout.txt"), layout);
             } else if let Some(rest) = body.strip_prefix("chats|") {
                 if let Ok(mut s) = s_ipc.lock() {
-                    if !s.viewing_archive {
+                    // The new-chat screen lists no conversations; keep the ones known.
+                    let empty_elsewhere = rest.is_empty() && s.url.contains("/conversations/new");
+                    if !s.viewing_archive && !empty_elsewhere {
                         s.google_chats = combined::parse_google_report(rest);
                     }
                 }
@@ -661,7 +707,7 @@ impl DeskApp {
         let s = self.shared.lock().unwrap();
         let rest = s.url.split("/conversations/").nth(1)?;
         let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-        (!id.is_empty()).then_some(id)
+        (!id.is_empty() && id != "new").then_some(id)
     }
 
     /// Shows Google's page itself (the person asked for it, or it needs to be seen).
@@ -1294,10 +1340,9 @@ impl DeskApp {
             draw_logo(ui, 28.0);
             ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.is_on(Source::Messages) && primary_button(ui, pal, self.webview.is_some(), "+  New chat")
-                    .on_hover_text("Start a new Google Messages chat").clicked()
-                {
-                    self.new_google_chat();
+                let any = protocols::ALL.iter().any(|p| self.is_on(p.source));
+                if any && primary_button(ui, pal, true, "+  New chat").on_hover_text("Start a new chat").clicked() {
+                    self.open_picker();
                 }
             });
         });
@@ -1741,8 +1786,10 @@ impl DeskApp {
         let (name, group, mut messages, notice, ready, loaded) = {
             let s = self.signal.lock();
             let chat = s.chats.iter().find(|c| c.key == key);
+            let contact = s.contacts.iter().find(|c| c.0 == key);
             (
-                chat.map(|c| c.name.clone()).unwrap_or_else(|| "Signal chat".to_owned()),
+                chat.map(|c| c.name.clone()).or_else(|| contact.map(|c| c.1.clone()))
+                    .unwrap_or_else(|| "Signal chat".to_owned()),
                 chat.is_some_and(|c| c.group),
                 if s.open.as_deref() == Some(key) { s.messages.clone() } else { Vec::new() },
                 s.notice.clone(),
@@ -1865,7 +1912,8 @@ impl DeskApp {
                 .as_ref()
                 .map(|(c, _)| c.clone())
                 .filter(|c| c.id == id && (self.sample_google || page_id.as_deref() == Some(id)));
-            (name.unwrap_or_else(|| "Text messages".to_owned()), conv)
+            let picked = self.new_chat_id.as_ref().filter(|n| n.0 == id).map(|n| n.1.clone());
+            (name.or(picked).unwrap_or_else(|| "Text messages".to_owned()), conv)
         };
         // Only what the page is showing now counts for sending; an earlier reading is for display.
         let readable = conv.as_ref().is_some_and(|c| c.found);
@@ -1881,7 +1929,8 @@ impl DeskApp {
             }
             _ => self.google_seen.iter().find(|s| s.id == id).cloned().or_else(|| conv.clone()),
         };
-        let ready = connected && readable;
+        let fresh = self.new_chat_id.as_ref().is_some_and(|n| n.0 == id) && page_id.as_deref() == Some(id);
+        let ready = connected && (readable || fresh);
         let group = conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.outgoing && !i.sender.is_empty()));
 
         // A text handed to the page shows as "Sending…" until the page lists it.
@@ -1906,6 +1955,10 @@ impl DeskApp {
                     ui.add_space(6.0);
                     ui.spacing_mut().item_spacing.y = if self.compact { 1.0 } else { 3.0 };
                     // A slow WebKit load must never replace the native chat.
+                    if fresh && !shown.as_ref().is_some_and(&has_messages) {
+                        hint(ui, "No messages yet.");
+                        return;
+                    }
                     let elapsed = self.google_opened.map(|t| t.elapsed()).unwrap_or_default();
                     let timeout = Duration::from_secs(8);
                     if !conv.as_ref().is_some_and(|c| c.items.iter().any(|i| !i.divider)) && elapsed < timeout {
@@ -2140,10 +2193,10 @@ impl DeskApp {
             };
             ui.label(egui::RichText::new(format!("{names} in the list on the left.")).weak());
             ui.add_space(18.0);
-            if self.is_on(Source::Messages)
-                && primary_button(ui, pal, self.webview.is_some(), "+  New text message").clicked()
+            if protocols::ALL.iter().any(|p| self.is_on(p.source))
+                && primary_button(ui, pal, true, "+  New chat").clicked()
             {
-                self.new_google_chat();
+                self.open_picker();
             }
         });
     }
@@ -2732,6 +2785,21 @@ impl eframe::App for DeskApp {
             }
         }
 
+        if self.picker_uses_page() {
+            let at = self.shared.lock().unwrap().new_chat_click.take();
+            if let (Some((x, y)), Some(wv)) = (at, &self.webview) {
+                #[cfg(target_os = "macos")]
+                mac_click(wv, x * self.zoom(), y * self.zoom());
+                #[cfg(windows)]
+                {
+                    use wry::WebViewExtWindows;
+                    cdp::click(&wv.webview(), x, y);
+                }
+                #[cfg(target_os = "linux")]
+                let _ = (x, y, wv);
+            }
+        }
+
         // How sending through Google's page went. On failure the text goes back in the box.
         let sent = self.shared.lock().unwrap().send_result.take();
         if sent.is_some() {
@@ -2849,6 +2917,8 @@ impl eframe::App for DeskApp {
         // (The page is a window of its own that would cover the Settings dialog, so it steps
         // aside while that's open.)
         let mode: u8 = match self.view {
+            // The new-chat picker: the page is out of the way, running if it's being read.
+            _ if self.picker.is_some() => if self.picker_uses_page() { 2 } else { 0 },
             View::Web if self.page_ready(&ctx) && self.settings_tab.is_none()
                 && !matches!(self.setup, Some(Setup::Checking | Setup::Choose | Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
@@ -2944,6 +3014,7 @@ impl eframe::App for DeskApp {
             View::Home if matches!(self.setup, Some(Setup::Choose | Setup::Connected(_))) => {}
             View::Home => self.home(ui),
         });
+        self.picker_dialog(&ctx);
         self.setup_dialog(&ctx);
         if let Some(tab) = self.settings_tab {
             self.settings_dialog(&ctx, tab);

@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Mon Dec 28 2026 Grapevine builder - 0.4.0-21
+- New chat asks for the service and lists its contacts.
+
 * Mon Dec 28 2026 Grapevine builder - 0.4.0-20
 - macOS: send through Google Messages with a real click; colour emoji.
 

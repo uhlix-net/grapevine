@@ -132,6 +132,8 @@ pub struct State {
     pub incoming: u64,
     /// Fetching messages that arrived while the app was closed.
     pub catching_up: bool,
+    /// People who can be messaged: (chat key, name, number).
+    pub contacts: Vec<(String, String, String)>,
     pub photo_result: Option<(u64, bool)>,
 }
 
@@ -773,6 +775,15 @@ async fn refresh_chats(manager: &Mgr, saved: &Saved, names: &Rc<RefCell<Names>>,
             push(Thread::Group(k), &mut threads);
         }
     }
+    let contacts: Vec<(String, String, String)> = match store.contacts().await {
+        Ok(all) => all.flatten().filter(|c| c.uuid != me).filter_map(|c| {
+            let number = c.phone_number.as_ref().map(ToString::to_string).unwrap_or_default();
+            let name = Some(c.name.trim()).filter(|n| !n.is_empty()).unwrap_or(&number).to_owned();
+            (!name.is_empty()).then(|| (key_of(&Thread::Contact(ServiceId::Aci(Aci::from(c.uuid)))), name, number))
+        }).collect(),
+        Err(_) => Vec::new(),
+    };
+    ui.update(|s| s.contacts = contacts);
     let contact_ids: Vec<uuid_type::Uuid> = names.by_uuid.keys().copied().collect();
     for uuid in contact_ids {
         push(Thread::Contact(ServiceId::Aci(Aci::from(uuid))), &mut threads);

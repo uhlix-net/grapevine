@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod capture;
 #[cfg(windows)]
 mod cdp;
@@ -924,7 +924,15 @@ pub fn app_folder() -> PathBuf {
                 APP_NAME,
                 OLD_APP_NAME,
             );
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let (base, new, old) = (
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("Library/Application Support"))
+                    .unwrap_or_else(std::env::temp_dir),
+                "Grapevine",
+                "SMS Desk",
+            );
+            #[cfg(not(any(windows, target_os = "macos")))]
             let (base, new, old) = (
                 std::env::var_os("XDG_DATA_HOME")
                     .map(PathBuf::from)
@@ -1027,11 +1035,11 @@ fn main() {
         },
     };
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let code = desktop::run(parsed);
     #[cfg(target_os = "linux")]
     let code = linux::run(parsed);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let code = {
         let _ = parsed;
         eprintln!("{APP_NAME} runs on Windows and Linux.");

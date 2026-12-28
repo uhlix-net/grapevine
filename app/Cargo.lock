@@ -2136,6 +2136,7 @@ dependencies = [
  "qrcode",
  "raw-window-handle",
  "reqwest",
+ "security-framework",
  "serde_json",
  "sqlx",
  "tempfile",

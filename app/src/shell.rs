@@ -24,7 +24,8 @@ pub fn open_in_browser(url: &str) {
     #[cfg(not(windows))]
     {
         // The desktop's own "open this link" helper; the address is passed as one argument.
-        let _ = std::process::Command::new("xdg-open")
+        let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+        let _ = std::process::Command::new(opener)
             .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

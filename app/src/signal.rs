@@ -36,6 +36,8 @@ type Mgr = Manager<SqliteStore, Registered>;
 const DEVICE_NAME: &str = "Grapevine (Linux)";
 #[cfg(windows)]
 const DEVICE_NAME: &str = "Grapevine (Windows)";
+#[cfg(target_os = "macos")]
+const DEVICE_NAME: &str = "Grapevine (Mac)";
 
 /// Where Signal stands, as the window shows it.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1334,10 +1336,11 @@ mod tests {
 }
 // Keep the passphrase in the desktop Secret Service. Only a random lookup ID
 // lives alongside the encrypted database. Never replace an inaccessible key.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod secret {
     use std::io::{Read, Write};
     use std::path::Path;
+    #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
 
     fn random() -> std::io::Result<String> {
@@ -1350,6 +1353,7 @@ pub(crate) mod secret {
         value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
+    #[cfg(target_os = "linux")]
     fn tool(action: &str, id: &str) -> Command {
         let mut cmd = Command::new("/usr/bin/secret-tool");
         cmd.arg(action);
@@ -1358,6 +1362,38 @@ pub(crate) mod secret {
         }
         cmd.args(["application", "grapevine", "database", id]);
         cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lookup(id: &str) -> std::io::Result<Option<String>> {
+        let result = tool("lookup", id).output()?;
+        Ok(result.status.success().then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn store(id: &str, pass: &str) -> std::io::Result<()> {
+        let mut child = tool("store", id).stdin(Stdio::piped()).spawn()?;
+        let written = child.stdin.take().unwrap().write_all(pass.as_bytes());
+        if !child.wait()?.success() {
+            return Err(std::io::Error::other("Could not store Signal key"));
+        }
+        written
+    }
+
+    #[cfg(target_os = "macos")]
+    const SERVICE: &str = "net.uhlix.grapevine";
+
+    #[cfg(target_os = "macos")]
+    fn lookup(id: &str) -> std::io::Result<Option<String>> {
+        Ok(security_framework::passwords::get_generic_password(SERVICE, id)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn store(id: &str, pass: &str) -> std::io::Result<()> {
+        security_framework::passwords::set_generic_password(SERVICE, id, pass.as_bytes())
+            .map_err(|_| std::io::Error::other("Could not store Signal key"))
     }
 
     pub fn passphrase(dir: &Path) -> Result<String, String> {
@@ -1377,10 +1413,8 @@ pub(crate) mod secret {
             if !valid(&id) {
                 return Err(Error::other("Invalid Signal key identifier"));
             }
-            let result = tool("lookup", &id).output()?;
-            let pass = String::from_utf8_lossy(&result.stdout);
-            if result.status.success() && valid(pass.trim()) {
-                return Ok(pass.trim().to_owned());
+            if let Some(pass) = lookup(&id)?.filter(|pass| valid(pass)) {
+                return Ok(pass);
             }
             return Err(Error::other("Signal key unavailable"));
         }
@@ -1389,12 +1423,7 @@ pub(crate) mod secret {
         }
         let id = random()?;
         let pass = random()?;
-        let mut child = tool("store", &id).stdin(Stdio::piped()).spawn()?;
-        let written = child.stdin.take().unwrap().write_all(pass.as_bytes());
-        if !child.wait()?.success() {
-            return Err(Error::other("Could not store Signal key"));
-        }
-        written?;
+        store(&id, &pass)?;
         std::fs::File::create_new(path)?.write_all(id.as_bytes())?;
         Ok(pass)
     }
@@ -1402,6 +1431,9 @@ pub(crate) mod secret {
     pub fn forget(dir: &Path) {
         if let Ok(id) = std::fs::read_to_string(dir.join("key-id")) {
             if valid(&id) {
+                #[cfg(target_os = "macos")]
+                let _ = security_framework::passwords::delete_generic_password(SERVICE, &id);
+                #[cfg(target_os = "linux")]
                 let _ = tool("clear", &id).spawn().map(|mut child| {
                     std::thread::spawn(move || child.wait());
                 });

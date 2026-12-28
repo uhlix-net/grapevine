@@ -11,10 +11,12 @@ use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
 #[cfg(target_os = "linux")]
 use crate::linux::{self as capture, WebView, PageLoadEvent};
 #[cfg(windows)]
-use crate::{capture, cdp};
-#[cfg(windows)]
+use crate::cdp;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::capture;
+#[cfg(any(windows, target_os = "macos"))]
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
 use crate::combined::{self, ChatFilter, GoogleChat, GoogleConv, GoogleItem, Row, Source};
@@ -43,7 +45,7 @@ const EMOJI: &[(&str, &str)] = &[
 /// One tap reactions on a Signal message.
 const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn web_bounds(px: [i32; 4]) -> wry::Rect {
     wry::Rect {
         position: PhysicalPosition::new(px[0], px[1]).into(),
@@ -173,7 +175,7 @@ struct ImageDraft {
 
 struct DeskApp {
     shared: Arc<Mutex<Shared>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     web_context: WebContext,
     sample_chats: bool,
     webview: Option<WebView>,
@@ -344,7 +346,7 @@ impl DeskApp {
         }
         Self {
             shared,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             web_context: WebContext::new(Some(crate::data_dir(screenshot.is_some()))),
             sample_chats,
             webview: None,
@@ -419,7 +421,7 @@ impl DeskApp {
 
     fn create_webview(&mut self, frame: &eframe::Frame, ctx: &egui::Context, px: [i32; 4]) {
         let dark = self.palette(ctx).dark;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let bg = if dark { (32, 33, 36, 255) } else { (255, 255, 255, 255) };
 
         let s_load = self.shared.clone();
@@ -534,17 +536,11 @@ impl DeskApp {
         #[cfg(target_os = "linux")]
         let result = WebView::new(frame, px, crate::data_dir(self.screenshot.is_some()), &start_url,
             dark, STATUS_SCRIPT, ipc, load, title_changed);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let result = {
+            #[cfg(windows)]
             use wry::WebViewBuilderExtWindows;
             let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
-                // The page spends most of its time out of sight now (its chats are drawn by the
-                // app), so keep its timers and updates at full speed while it's hidden. wry's own
-                // default switches are kept alongside.
-                .with_additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
-                     --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
-                )
                 .with_url(start_url)
                 .with_bounds(web_bounds(px))
                 // Shown once the page has hidden its own chat list (see `page_ready`).
@@ -570,6 +566,22 @@ impl DeskApp {
                     PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
                     _ => PermissionResponse::Default,
                 });
+
+            // The page spends most of its time out of sight now (its chats are drawn by the
+            // app), so keep its timers and updates at full speed while it's hidden. wry's own
+            // default switches are kept alongside.
+            #[cfg(windows)]
+            let builder = builder.with_additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+                 --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            );
+            // The same for WebKit (macOS 14 and later). Google expects a Safari browser, and a
+            // check run must not touch the person's pairing.
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
+                .with_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
+                .with_incognito(self.screenshot.is_some());
 
             builder.build_as_child(frame)
         };
@@ -668,7 +680,7 @@ impl DeskApp {
             Source::Messages => {
                 if let Some(wv) = &self.webview {
                     let _ = wv.clear_all_browsing_data();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     let _ = wv.load_url(crate::HOME_URL);
                 }
                 self.fresh_shared();
@@ -938,13 +950,13 @@ impl DeskApp {
     fn sync_web_theme(&mut self, ctx: &egui::Context) {
         let dark = self.palette(ctx).dark;
         if self.web_theme_sent != Some(dark) {
-            if let Some(wv) = &self.webview {
+            if let Some(_wv) = &self.webview {
                 #[cfg(target_os = "linux")]
-                wv.set_dark(dark);
+                _wv.set_dark(dark);
                 #[cfg(windows)]
                 use wry::WebViewExtWindows;
                 #[cfg(windows)]
-                let _ = wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
+                let _ = _wv.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
                 self.web_theme_sent = Some(dark);
             }
         }
@@ -1989,10 +2001,11 @@ impl DeskApp {
             if let Some(draft) = &self.image_draft {
                 if let Some(wv) = &self.webview {
                     self.google_notice = None;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(not(windows))]
                     {
                         let reply = self.reply_to.as_ref().map(|r| (r.key.as_str(), r.from_end, r.text.as_str()));
-                        wv.evaluate_script(&draft.file.google_script(id, &text, reply, self.photo_token));
+                        let script = draft.file.google_script(id, &text, reply, self.photo_token);
+                        let _ = wv.evaluate_script(&script);
                     }
                     #[cfg(windows)]
                     {
@@ -2031,8 +2044,8 @@ impl DeskApp {
                     s.send_result = None;
                     s.send_fallback = None;
                 }
-                #[cfg(target_os = "linux")]
-                wv.evaluate_script(&old);
+                #[cfg(not(windows))]
+                let _ = wv.evaluate_script(&old);
                 #[cfg(windows)]
                 {
                     self.google_fallback = Some((old, plain));
@@ -2435,6 +2448,8 @@ impl DeskApp {
             ui.add_space(ui.available_height() * 0.25);
             draw_logo(ui, 56.0);
             ui.add_space(12.0);
+            #[cfg(target_os = "macos")]
+            ui.heading("The macOS web engine couldn't start Google Messages");
             #[cfg(target_os = "linux")]
             ui.heading("WebKitGTK couldn’t start Google Messages");
             #[cfg(windows)]
@@ -4166,7 +4181,7 @@ fn signal_dir() -> PathBuf {
 /// and only when the person confirmed it in Settings.
 fn forget_signal_folder() {
     let dir = signal_dir();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     signal::secret::forget(&dir);
     let aside = dir.with_file_name(format!("Signal-reset-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let target = if std::fs::rename(&dir, &aside).is_ok() { aside } else { dir };
@@ -4338,6 +4353,21 @@ fn use_windows_fonts(ctx: &egui::Context) {
     }
 }
 
+/// The system font in front of the built-in ones (which still supply emoji and symbols).
+#[cfg(target_os = "macos")]
+fn use_mac_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut bold = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+        fonts.font_data.insert("ui".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".to_owned());
+        bold.insert(0, "ui".to_owned());
+    }
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    ctx.set_fonts(fonts);
+    BOLD_FONT.store(true, Ordering::Relaxed);
+}
+
 // The windowing backend sets ICON_SMALL. Supply ICON_BIG explicitly for the taskbar.
 #[cfg(windows)]
 fn set_taskbar_icon(cc: &eframe::CreationContext<'_>) {
@@ -4378,6 +4408,8 @@ pub fn run(args: Args) -> i32 {
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]
             crate::linux::fonts(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            use_mac_fonts(&cc.egui_ctx);
             #[cfg(windows)]
             {
                 use_windows_fonts(&cc.egui_ctx);

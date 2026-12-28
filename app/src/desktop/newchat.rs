@@ -152,7 +152,7 @@ impl DeskApp {
                             ui.label(egui::RichText::new(if google {
                                 "Looking for contacts…"
                             } else if contacts.is_empty() {
-                                "No contacts yet. They may still be syncing from your phone."
+                                "No contacts from your phone's address book yet. They may still be syncing."
                             } else {
                                 "No matching contacts."
                             }).weak());

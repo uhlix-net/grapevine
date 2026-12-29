@@ -7,3 +7,7 @@ PROTOC = { value = "tools/protoc/bin/protoc.exe", relative = true }
 # Rust crypto (bundled-sqlcipher-custom-crypto) and never links OpenSSL. The folder is empty.
 OPENSSL_LIB_DIR = { value = "tools/no-openssl", relative = true }
 OPENSSL_INCLUDE_DIR = { value = "tools/no-openssl", relative = true }
+
+# Windows: no separate Visual C++ runtime to install.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

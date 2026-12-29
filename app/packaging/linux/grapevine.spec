@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Mon Dec 28 2026 Grapevine builder - 0.5.0-24
+- First public release.
+
 * Mon Dec 28 2026 Grapevine builder - 0.4.0-23
 - New Signal chat lists only people in the phone's address book.
 

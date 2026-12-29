@@ -9,8 +9,8 @@ of the WebKitGTK web engine:
 
 | Package | For | Web engine it uses |
 |---|---|---|
-| `grapevine-<version>-9.el9.x86_64.rpm` | RHEL 9, AlmaLinux 9, Rocky Linux 9, Oracle Linux 9 | WebKitGTK 4.0 (standard repositories) |
-| `grapevine-<version>-9.el10.x86_64.rpm` | RHEL 10, AlmaLinux 10, Rocky Linux 10, current Fedora, and Fedora Atomic systems such as Bazzite, Bluefin, Aurora and Silverblue | WebKitGTK 4.1 (on the RHEL 10 family it comes from EPEL) |
+| `grapevine-<version>-24.el9.x86_64.rpm` | RHEL 9, AlmaLinux 9, Rocky Linux 9, Oracle Linux 9 | WebKitGTK 4.0 (standard repositories) |
+| `grapevine-<version>-24.el10.x86_64.rpm` | RHEL 10, AlmaLinux 10, Rocky Linux 10, current Fedora, and Fedora Atomic systems such as Bazzite, Bluefin, Aurora and Silverblue | WebKitGTK 4.1 (on the RHEL 10 family it comes from EPEL) |
 
 Grapevine shares its inbox and chat interface with Windows. Use Ctrl+F to search chats,
 filter by unread or service, and open Settings for Messaging Apps, themes, compact
@@ -27,16 +27,16 @@ keyring. Disabling Signal preserves the link. Start over removes local Signal da
 
 Red Hat 9 family:
 
-    sudo dnf install ./grapevine-0.4.0-23.el9.x86_64.rpm
+    sudo dnf install ./grapevine-0.5.0-24.el9.x86_64.rpm
 
 Red Hat 10 family (turn on EPEL first, once):
 
     sudo dnf install epel-release        # RHEL itself: see https://docs.fedoraproject.org/en-US/epel/
-    sudo dnf install ./grapevine-0.4.0-23.el10.x86_64.rpm
+    sudo dnf install ./grapevine-0.5.0-24.el10.x86_64.rpm
 
 Fedora (Workstation, KDE and other regular editions):
 
-    sudo dnf install ./grapevine-0.4.0-23.el10.x86_64.rpm
+    sudo dnf install ./grapevine-0.5.0-24.el10.x86_64.rpm
 
 dnf installs GTK and WebKitGTK automatically, and removes an old `sms-desk` package in the same
 step. Afterwards, Grapevine appears in the applications menu. Remove it with
@@ -47,12 +47,12 @@ step. Afterwards, Grapevine appears in the applications menu. Remove it with
 These systems keep the operating system read-only, so packages are added ("layered") with
 rpm-ostree instead of dnf, and take effect after a restart:
 
-    rpm-ostree install ./grapevine-0.4.0-23.el10.x86_64.rpm
+    rpm-ostree install ./grapevine-0.5.0-24.el10.x86_64.rpm
     systemctl reboot
 
 If the old SMS Desk package is layered, swap it in the same step instead:
 
-    rpm-ostree uninstall sms-desk --install ./grapevine-0.4.0-23.el10.x86_64.rpm
+    rpm-ostree uninstall sms-desk --install ./grapevine-0.5.0-24.el10.x86_64.rpm
     systemctl reboot
 
 rpm-ostree fetches GTK and WebKitGTK from Fedora's repositories if the system image doesn't

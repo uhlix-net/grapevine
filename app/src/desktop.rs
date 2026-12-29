@@ -1858,8 +1858,12 @@ impl DeskApp {
                         if m.edited {
                             time = format!("Edited  {time}");
                         }
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), &time));
-                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, ready, ready, &previews)) {
+                        // With the time, and wherever the next message's status differs.
+                        let mark = (m.status != signal::Status::None
+                            && (!time.is_empty() || messages.get(i+1).is_none_or(|n| !n.outgoing || n.status != m.status)))
+                            .then_some(m.status);
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), &time, mark));
+                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, ready, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
                             }
@@ -2037,6 +2041,7 @@ impl DeskApp {
                             photos: it.photos.clone(),
                             text,
                             outgoing: it.outgoing,
+                            status: it.status,
                             editable: it.outgoing && it.media.is_empty() && !it.key.is_empty(),
                             sender: if it.outgoing { String::new() } else { it.sender.clone() },
                             time_ms: i as u64,
@@ -2044,8 +2049,9 @@ impl DeskApp {
                             ..Default::default()
                         };
                         let stamp = combined::google_stamp(&c.items, i);
-                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m)));
-                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, false, ready, &previews));
+                        let mark = (it.outgoing && it.status != signal::Status::None).then_some(it.status);
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m), mark));
+                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, mark, false, ready, &previews));
                         if matches!(action, Some(BubbleAction::Edit)) {
                             open_page = true;
                             if let Some(wv) = &self.webview {
@@ -2092,7 +2098,7 @@ impl DeskApp {
                     }
                     if let Some((text, _)) = &self.google_sending {
                         let m = signal::Message { text: text.clone(), outgoing: true, time_ms: u64::MAX, ..Default::default() };
-                        bubble(ui, &m, pal, "Sending…", false, false, &previews);
+                        bubble(ui, &m, pal, "Sending…", None, false, false, &previews);
                     }
                 });
         });
@@ -3637,6 +3643,7 @@ fn bubble(
     m: &signal::Message,
     pal: &Palette,
     time: &str,
+    mark: Option<signal::Status>,
     can_react: bool,
     can_reply: bool,
     previews: &Previews,
@@ -3904,8 +3911,16 @@ fn bubble(
         }
         ui.add_space(4.0);
     }
-    if !time.is_empty() {
-        let (stamp, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
+    if !time.is_empty() || mark.is_some() {
+        let (mut stamp, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
+        if let Some(status) = mark {
+            let width = status_width(status);
+            let at = Rect::from_min_size(egui::pos2(stamp.max.x - 4.0 - width, stamp.min.y), egui::vec2(width, stamp.height()));
+            draw_status(ui.painter(), at, status, ui.visuals().weak_text_color(), pal.accent, ui.visuals().panel_fill);
+            let note = if m.status_note.is_empty() { status_word(status) } else { &m.status_note };
+            ui.interact(at, egui::Id::unique(("status", m.time_ms, m.author.as_str())), Sense::hover()).on_hover_text(note);
+            stamp.max.x = at.min.x - 1.0;
+        }
         let (pos, align) = if m.outgoing {
             (stamp.right_center() - egui::vec2(4.0, 0.0), egui::Align2::RIGHT_CENTER)
         } else {
@@ -3914,6 +3929,42 @@ fn bubble(
         ui.painter().text(pos, align, time, FontId::proportional(11.0), ui.visuals().weak_text_color());
     }
     picked
+}
+
+fn status_word(status: signal::Status) -> &'static str {
+    use signal::Status::*;
+    match status {
+        None => "",
+        Sending => "Sending",
+        Sent => "Sent",
+        Delivered => "Delivered",
+        Read => "Read",
+    }
+}
+
+fn status_width(status: signal::Status) -> f32 {
+    if status >= signal::Status::Delivered { 19.0 } else { 12.0 }
+}
+
+/// Signal's marks: one ringed check when sent, two when delivered, two filled ones when read,
+/// and an empty ring while sending.
+fn draw_status(p: &egui::Painter, rect: Rect, status: signal::Status, muted: Color32, accent: Color32, behind: Color32) {
+    use signal::Status::*;
+    let rings: &[f32] = if status >= Delivered { &[6.0, 13.0] } else { &[6.0] };
+    for x in rings {
+        let c = egui::pos2(rect.min.x + x, rect.center().y);
+        let ink = if status == Read {
+            p.circle(c, 5.5, accent, egui::Stroke::new(1.0, behind));
+            behind
+        } else {
+            p.circle(c, 5.5, behind, egui::Stroke::new(1.0, muted));
+            muted
+        };
+        if status != Sending {
+            let check = [c + egui::vec2(-2.6, 0.1), c + egui::vec2(-0.7, 2.0), c + egui::vec2(2.8, -1.8)];
+            p.line(check.to_vec(), egui::Stroke::new(1.3, ink));
+        }
+    }
 }
 
 /// What a message bubble shows for the link in it.
@@ -4382,6 +4433,9 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
             ..Default::default()
         };
         let mut answer = item(false, true, "Perfect, see you then 👍", "8:07 AM", "");
+        answer.status = signal::Status::Delivered;
+        let mut moved = item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", "");
+        moved.status = signal::Status::Read;
         answer.quote = "Dentist office: Reminder: appointment tomorrow at 9:30".into();
         let conv = GoogleConv {
             id: "s1".into(),
@@ -4389,7 +4443,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
             items: vec![
                 item(true, false, "Yesterday", "", ""),
                 item(false, false, "Hi! This is a reminder of your cleaning appointment on Thursday.", "4:12 PM", ""),
-                item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", ""),
+                moved,
                 item(true, false, "Today", "", ""),
                 item(false, false, "Done 👍 Here is the map to our new office: https://example.com/maps/new-office/parking-and-entrance", "8:02 AM", ""),
                 item(false, false, "", "8:02 AM", "Photo"),
@@ -4446,14 +4500,19 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
     drive.mine = Some("👍".into());
     // A reply, quoting an earlier message.
     drive.quote = Some(("You".into(), "Yes, two seats in row F. 🎟️".into()));
+    tickets.status = signal::Status::Read;
+    let mut found = m(6, true, &format!("Found the trail for Saturday: {SAMPLE_LINK_1}"));
+    found.status = signal::Status::Delivered;
+    let mut thumb = m(1, true, "👍");
+    thumb.status = signal::Status::Sent;
     st.messages = vec![
         m(50, false, "Hey! Did you get the tickets? 😄"),
         tickets,
-        m(6, true, &format!("Found the trail for Saturday: {SAMPLE_LINK_1}")),
+        found,
         m(5, false, "Parking is at www.example.net/lot-b"),
         signal::Message { photos: vec![photo], ..m(3, false, "Great. Are we still on for Saturday?") },
         drive,
-        m(1, true, "👍"),
+        thumb,
     ];
     if sample_google { View::GoogleChat("s1".into()) } else { View::SignalChat(key) }
 }

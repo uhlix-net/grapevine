@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Tue Dec 29 2026 Grapevine builder - 0.5.1~rc3-27
+- Show sent, delivered and read marks on your messages.
+
 * Tue Dec 29 2026 Grapevine builder - 0.5.1~rc2-26
 - Keep update progress visible after closing Settings.
 

@@ -12,6 +12,7 @@ mod capture;
 #[cfg(windows)]
 mod cdp;
 mod combined;
+mod files;
 mod linkpreview;
 mod photo;
 #[cfg(target_os = "linux")]
@@ -394,6 +395,11 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const photos = remaining ? photosOf(w, qEl).slice(0, remaining) : [];
       remaining -= photos.length;
       const media = photos.length ? 'Photo' : mediaOf(w, qEl);
+      // A file has no message text; show what the page says about it (its name and size).
+      if (media === 'Attachment' && !text) {
+        const part = w.querySelector('mws-attachment-message-part, mws-file-message-part, [data-e2e-attachment]');
+        text = keep(part?.innerText).slice(0, 200);
+      }
       let outgoing;
       const attr = w.getAttribute('is-outgoing');
       if (attr === 'true' || attr === 'false') outgoing = attr === 'true';

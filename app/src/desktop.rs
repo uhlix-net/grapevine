@@ -23,6 +23,7 @@ use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
 use crate::combined::{self, ChatFilter, GoogleChat, GoogleConv, GoogleItem, Row, Source};
+use crate::files::{FileRef, State as FileState};
 use crate::linkpreview::{self, Card, Previews, Shown};
 use crate::protocols::{self, BadgeShape, Enabled};
 use crate::signal::{self, Command, Link, QuoteRef, SignalHandle};
@@ -170,6 +171,8 @@ enum BubbleAction {
     React(String),
     Reply,
     Edit,
+    /// Download a file and open it.
+    Save(FileRef),
 }
 
 /// The message a reply being written quotes.
@@ -1862,7 +1865,7 @@ impl DeskApp {
                         let mark = (m.status != signal::Status::None
                             && (!time.is_empty() || messages.get(i+1).is_none_or(|n| !n.outgoing || n.status != m.status)))
                             .then_some(m.status);
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), &time, mark));
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), m.files.len(), &time, mark));
                         match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, ready, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
@@ -1877,6 +1880,14 @@ impl DeskApp {
                                     emoji,
                                     remove,
                                 });
+                            }
+                            Some(BubbleAction::Save(file)) => {
+                                if ready {
+                                    file.set(FileState::Getting);
+                                    self.signal.send(Command::SaveFile(file));
+                                } else {
+                                    file.set(FileState::Failed);
+                                }
                             }
                             Some(BubbleAction::Reply) => {
                                 let who = if m.outgoing {
@@ -3649,7 +3660,8 @@ fn bubble(
     previews: &Previews,
 ) -> Option<BubbleAction> {
     let max_w = (ui.available_width() * 0.72).max(140.0);
-    let link = bubble_link(m, previews);
+    // A file's name isn't a link to preview.
+    let link = if m.attachment_only { LinkView::None } else { bubble_link(m, previews) };
     let (fill, color) = if m.outgoing {
         (pal.sent, pal.sent_text)
     } else if pal.dark {
@@ -3661,7 +3673,7 @@ fn bubble(
     let jumbo = m.text.chars().count() <= 12
         && m.text.chars().any(|c| c as u32 >= 0x2000)
         && !m.text.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation());
-    let standalone = jumbo && m.photos.is_empty() && m.quote.is_none();
+    let standalone = jumbo && m.photos.is_empty() && m.files.is_empty() && m.quote.is_none();
     let (fill, color) = if standalone {
         (Color32::TRANSPARENT, ui.visuals().text_color())
     } else { (fill, color) };
@@ -3669,9 +3681,11 @@ fn bubble(
     // Size the bubble to its text (up to max_w), so short messages get short bubbles.
     let p = ui.painter();
     let pictures: Vec<_> = m.photos.iter().filter_map(|p| p.texture().map(|t| (p, t))).collect();
-    let hide_label = m.attachment_only && !pictures.is_empty() && pictures.len() == m.photos.len();
+    let hide_label = m.attachment_only && pictures.len() == m.photos.len() && !(pictures.is_empty() && m.files.is_empty());
+    let mut save = None;
     let natural = [
         if pictures.is_empty() { 0.0 } else { 288.0 },
+        if m.files.is_empty() { 0.0 } else { 250.0 },
         // Each line of a message that has several.
         m.text
             .lines()
@@ -3788,6 +3802,17 @@ fn bubble(
                             ui.data_mut(|d| d.insert_temp(open_photo_id(), photo.clone()));
                         }
                     }
+                    for file in &m.files {
+                        let tint = if m.outgoing || pal.dark {
+                            Color32::from_white_alpha(28)
+                        } else {
+                            Color32::from_black_alpha(14)
+                        };
+                        if file_card(ui, file, color, tint) {
+                            save = Some(file.clone());
+                        }
+                        ui.add_space(3.0);
+                    }
                     if !hide_label && !m.text.is_empty() {
                         message_text(ui, &m.text, text_size, color);
                     }
@@ -3811,7 +3836,7 @@ fn bubble(
     });
     let (buttons, bubble_rect) = row.inner;
 
-    let mut picked = None;
+    let mut picked = save.map(BubbleAction::Save);
     let popup_id = egui::Id::unique(("react", m.time_ms, m.author.as_str()));
     let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let pointer_here = popup_open || ui.rect_contains_pointer(row.response.rect);
@@ -4055,7 +4080,8 @@ fn bubble_link(m: &signal::Message, previews: &Previews) -> LinkView {
     let Some(url) = carried.map(|l| l.url.clone()).or_else(|| linkpreview::first_url(&m.text)) else {
         return LinkView::None;
     };
-    if m.outgoing {
+    let by_itself = m.outgoing || linkpreview::loads_by_itself(&url);
+    if by_itself {
         previews.request(&url);
     }
     match (previews.get(&url), carried) {
@@ -4075,7 +4101,7 @@ fn bubble_link(m: &signal::Message, previews: &Previews) -> LinkView {
         },
         (Some(Shown::Loading), _) => LinkView::Loading(url),
         (Some(Shown::Failed), _) => LinkView::None,
-        (None, _) if m.outgoing => LinkView::Loading(url),
+        (None, _) if by_itself => LinkView::Loading(url),
         (None, _) => LinkView::Ask(url),
     }
 }
@@ -4104,6 +4130,36 @@ fn cover_uv(picture: Vec2, target: Vec2) -> Rect {
         let h = src / dst;
         Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
     }
+}
+
+/// A file in a message bubble: its name, kind and size. Returns whether it should be downloaded;
+/// a file already downloaded is opened.
+fn file_card(ui: &mut egui::Ui, file: &FileRef, color: Color32, tint: Color32) -> bool {
+    let width = ui.available_width();
+    let state = file.state();
+    let hint = match &state {
+        FileState::Idle => "Click to open",
+        FileState::Getting => "Downloading…",
+        FileState::Saved(_) => "In Downloads",
+        FileState::Failed => "Couldn't download. Click to retry",
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 44.0), Sense::click());
+    ui.painter().rect_filled(rect, 10, tint);
+    let text = rect.shrink2(egui::vec2(10.0, 6.0));
+    let name = rows_galley(ui, &format!("📎 {}", file.name), FontId::new(13.0, bold()), color, text.width(), 1);
+    ui.painter().galley(text.min, name, color);
+    let about = rows_galley(ui, &format!("{} · {hint}", file.about()), FontId::proportional(11.0), color.gamma_multiply(0.75), text.width(), 1);
+    ui.painter().galley(egui::pos2(text.min.x, text.max.y - about.size().y), about, color);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(file.name.as_str());
+    if !response.clicked() {
+        return false;
+    }
+    match state {
+        FileState::Saved(path) if path.is_file() => shell::open_download(&path),
+        FileState::Getting => {}
+        _ => return true,
+    }
+    false
 }
 
 /// A link's preview inside its message bubble: the page's picture, title, description and site.
@@ -4495,6 +4551,10 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
     };
     let mut tickets = m(48, true, "Yes, two seats in row F. 🎟️");
     tickets.reactions = vec![("🎉".into(), 1), ("❤️".into(), 1)];
+    let trip = presage::libsignal_service::proto::AttachmentPointer {
+        file_name: Some("trip-plan.html".into()), content_type: Some("text/html".into()), size: Some(18_400), ..Default::default()
+    };
+    let trip = signal::Message { files: vec![FileRef::new(&trip)], attachment_only: true, ..m(2, false, "📎 trip-plan.html") };
     let mut drive = m(2, false, "I can drive this time.");
     drive.reactions = vec![("👍".into(), 1)];
     drive.mine = Some("👍".into());
@@ -4511,6 +4571,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
         found,
         m(5, false, "Parking is at www.example.net/lot-b"),
         signal::Message { photos: vec![photo], ..m(3, false, "Great. Are we still on for Saturday?") },
+        trip,
         drive,
         thumb,
     ];

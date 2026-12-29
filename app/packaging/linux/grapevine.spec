@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Tue Dec 29 2026 Grapevine builder - 0.5.1~rc4-28
+- Claude links are previewed without clicking; shared files can be opened; the scroll bar no longer covers the chat.
+
 * Tue Dec 29 2026 Grapevine builder - 0.5.1~rc3-27
 - Show sent, delivered and read marks on your messages.
 

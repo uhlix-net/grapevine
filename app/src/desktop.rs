@@ -2292,7 +2292,6 @@ impl DeskApp {
                             return;
                         }
                         if tab == SettingsTab::Updates {
-                            self.update_prompt = false;
                             self.updates_panel(ui, pal);
                             return;
                         }

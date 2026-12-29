@@ -98,6 +98,10 @@ impl DeskApp {
 
     pub(super) fn updates_panel(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let state = self.updater.state();
+        // This tab already offers the update, so the prompt needn't.
+        if matches!(state, State::Available(_)) {
+            self.update_prompt = false;
+        }
         let mut choice = Choice::None;
         ui.add_space(8.0);
         ui.label(egui::RichText::new(format!("You have version {VERSION} (build {}).", include_str!("../build_number").trim())).size(13.0).weak());
@@ -155,6 +159,8 @@ impl DeskApp {
             Choice::Check => self.updater.check(),
             Choice::Install => {
                 if let State::Available(r) | State::InstallFailed(r, _) = self.updater.state() {
+                    // Progress stays in view if Settings is closed meanwhile.
+                    self.update_prompt = true;
                     self.updater.install(r);
                 }
             }

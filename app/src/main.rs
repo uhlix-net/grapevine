@@ -980,6 +980,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     MessagingApps,
+    Display,
     Updates,
     About,
 }
@@ -998,6 +999,8 @@ pub struct Args {
     pub signal_link_check: bool,
     /// `--theme <name>`: colour theme for this run only (for checking how themes look).
     pub theme: Option<String>,
+    /// `--ui-scale <percent>`: interface size for this run only.
+    pub ui_scale: Option<u16>,
     /// `--sample-google` (with `--sample-chats`): open a made-up Google Messages chat in the
     /// app's own chat screen.
     pub sample_google: bool,
@@ -1143,6 +1146,7 @@ fn main() {
         sample_chats: args.iter().any(|a| a == "--sample-chats"),
         signal_link_check: args.iter().any(|a| a == "--signal-link-check"),
         theme: arg_after(&args, "--theme"),
+        ui_scale: arg_after(&args, "--ui-scale").and_then(|s| s.parse().ok()),
         sample_google: args.iter().any(|a| a == "--sample-google"),
         show_photo: args.iter().any(|a| a == "--show-photo"),
         show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
@@ -1151,6 +1155,8 @@ fn main() {
             Some(SettingsTab::Updates)
         } else if args.iter().any(|a| a == "--show-about") {
             Some(SettingsTab::About)
+        } else if args.iter().any(|a| a == "--show-display") {
+            Some(SettingsTab::Display)
         } else if args.iter().any(|a| a == "--show-options") {
             Some(SettingsTab::MessagingApps)
         } else {

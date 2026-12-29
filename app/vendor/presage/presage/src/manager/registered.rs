@@ -1275,6 +1275,21 @@ impl<S: Store> Manager<S, Registered> {
     /// [None] such that the chat will keep the current expire timer. If the expire timer is set,
     /// it will be used as is, and the expire timer version will be incremented. It will also
     /// potentially attach link previews. The actually sent message is returned.
+    /// Tells this account's other devices which messages were read here. (Grapevine addition.)
+    pub async fn send_read_sync(
+        &mut self,
+        read: Vec<libsignal_service::content::sync_message::Read>,
+    ) -> Result<(), Error<S::Error>> {
+        let mut sender = self.new_message_sender().await?;
+        sender
+            .send_sync_message(SyncMessage {
+                read,
+                ..SyncMessage::with_padding(&mut rand::rng())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn send_message(
         &mut self,
         recipient: impl Into<ServiceId>,

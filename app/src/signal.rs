@@ -20,7 +20,7 @@ use presage::libsignal_service::content::{Content, ContentBody, DataMessage, Gro
 use presage::libsignal_service::proto::data_message::{Quote, Reaction};
 use presage::libsignal_service::proto::Preview;
 use presage::libsignal_service::sender::AttachmentSpec;
-use presage::libsignal_service::proto::sync_message::{Content as SyncContent, Sent};
+use presage::libsignal_service::proto::sync_message::{Content as SyncContent, Read as ReadMark, Sent};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
@@ -227,6 +227,8 @@ pub enum Command {
     /// Show this chat's messages (None closes it) and mark it read.
     Open(Option<String>),
     /// Send text or an image with an optional caption and quote.
+    /// The person has seen this chat up to the message sent at `up_to`: tell their other devices.
+    MarkRead { key: String, up_to: u64 },
     /// Download a chat's file and open it.
     SaveFile(crate::files::FileRef),
     Send { key: String, text: String, photo: Option<(u64, Arc<crate::photo::ClipboardImage>)>, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
@@ -253,6 +255,8 @@ struct Saved {
     archived: HashSet<String>,
     muted: HashSet<String>,
     unread: HashMap<String, u32>,
+    /// How far into each chat the other devices have been told it's read (this run only).
+    told: HashMap<String, u64>,
 }
 
 impl Saved {
@@ -263,6 +267,7 @@ impl Saved {
             archived: HashSet::new(),
             muted: HashSet::new(),
             unread: HashMap::new(),
+            told: HashMap::new(),
         };
         if let Ok(text) = std::fs::read_to_string(dir.join("chat-settings.txt")) {
             for line in text.lines() {
@@ -298,6 +303,36 @@ impl Saved {
         lines.extend(self.unread.iter().filter(|(_, n)| **n > 0).map(|(k, n)| format!("unread {k} {n}")));
         lines.sort_unstable();
         let _ = std::fs::write(self.dir.join("chat-settings.txt"), lines.join("\n"));
+    }
+
+    /// Counts a message. Only other people's are ever unread; one of this account's own (sent
+    /// from any of its devices) means the chat was read there. Returns whether to save.
+    fn note_message(&mut self, key: &str, outgoing: bool, edited: bool, open: bool) -> bool {
+        if outgoing {
+            return !edited && self.unread.remove(key).is_some();
+        }
+        let mut changed = false;
+        if edited || !open {
+            *self.unread.entry(key.to_owned()).or_default() += 1;
+            changed = true;
+        }
+        // A new message brings an archived chat back (unless it's muted).
+        if !self.muted.contains(key) && self.archived.remove(key) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Lowers a chat's unread count to at most `left`.
+    fn keep_unread(&mut self, key: &str, left: usize) -> bool {
+        let Some(n) = self.unread.get(key).copied() else { return false };
+        let left = n.min(u32::try_from(left).unwrap_or(u32::MAX));
+        if left == 0 {
+            self.unread.remove(key);
+        } else {
+            self.unread.insert(key.to_owned(), left);
+        }
+        left != n
     }
 
     fn save_seen(&self) {
@@ -546,6 +581,16 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                 tokio::select! {
                     item = stream.next() => match item {
                         Some(Received::Content(content)) => {
+                            // Read on another of this account's devices: not unread here either.
+                            if let ContentBody::SynchronizeMessage(sync) = &content.body {
+                                if content.metadata.sender.raw_uuid() == me && !sync.read.is_empty() {
+                                    if apply_reads(&manager, &sync.read, &me, &mut saved).await {
+                                        saved.save();
+                                        dirty.set(true);
+                                    }
+                                    continue;
+                                }
+                            }
                             if matches!(content.body, ContentBody::ReceiptMessage(_)) {
                                 receipts_changed = true;
                                 continue;
@@ -566,23 +611,12 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                                 saved.save_seen();
                             }
                             let edited = edit_of(&content).is_some();
-                            if !outgoing || edited {
-                                let muted = saved.muted.contains(&key);
-                                let mut changed = false;
-                                if edited || open.as_deref() != Some(key.as_str()) {
-                                    *saved.unread.entry(key.clone()).or_default() += 1;
-                                    changed = true;
-                                }
-                                // A new message brings an archived chat back (unless it's muted).
-                                if !muted && saved.archived.remove(&key) {
-                                    changed = true;
-                                }
-                                if changed {
-                                    saved.save();
-                                }
-                                if !muted && !outgoing {
-                                    ui.update(|s| s.incoming += 1);
-                                }
+                            let is_open = open.as_deref() == Some(key.as_str());
+                            if saved.note_message(&key, outgoing, edited, is_open) {
+                                saved.save();
+                            }
+                            if !outgoing && !saved.muted.contains(&key) {
+                                ui.update(|s| s.incoming += 1);
                             }
                             if open.as_deref() == Some(key.as_str()) {
                                 load_messages(&manager, &key, &me, &names, ui).await;
@@ -676,6 +710,7 @@ async fn handle(
             }
             dirty.set(true);
         }
+        Command::MarkRead { key, up_to } => tell_read(sender, &key, up_to, me, saved).await,
         Command::SaveFile(file) => {
             let manager = manager.clone();
             let ctx = ui.ctx.clone();
@@ -794,6 +829,7 @@ async fn handle(
                 *n = (*n).max(1);
             } else {
                 saved.unread.remove(&key);
+                tell_read(sender, &key, u64::MAX, me, saved).await;
             }
             saved.save();
             dirty.set(true);
@@ -814,6 +850,54 @@ async fn handle(
         }
     }
     false
+}
+
+/// Another device read these: each of those chats has at most the newer messages unread.
+async fn apply_reads(manager: &Mgr, reads: &[ReadMark], me: &uuid_type::Uuid, saved: &mut Saved) -> bool {
+    let mut newest: HashMap<String, (Thread, u64)> = HashMap::new();
+    for read in reads {
+        let (Some(sender), Some(ts)) = (read.parse_sender_aci(), read.timestamp) else { continue };
+        let sender = ServiceId::Aci(sender);
+        let Ok(Some(thread)) = manager.store().thread_for_sender_and_timestamp(&sender, ts).await else { continue };
+        let entry = newest.entry(key_of(&thread)).or_insert((thread, ts));
+        entry.1 = entry.1.max(ts);
+    }
+    let mut changed = false;
+    for (key, (thread, ts)) in newest {
+        if !saved.unread.contains_key(&key) { continue; }
+        let Ok(later) = manager.store().messages(&thread, MessagesQueryParams::from(ts + 1..)).await else { continue };
+        let left = later
+            .flatten()
+            .filter(|c| edit_of(c).is_none() && text_of(c, me).is_some_and(|(_, mine)| !mine))
+            .count();
+        changed |= saved.keep_unread(&key, left);
+    }
+    changed
+}
+
+/// Sends the other devices a "read" for the messages of this chat they haven't been told about.
+async fn tell_read(manager: &mut Mgr, key: &str, up_to: u64, me: &uuid_type::Uuid, saved: &mut Saved) {
+    let Some(thread) = thread_from_key(key) else { return };
+    let after = saved.told.get(key).copied().unwrap_or(0);
+    if up_to <= after { return; }
+    let params = MessagesQueryParams::from(after + 1..).limit(200);
+    let Ok(found) = manager.store().messages(&thread, params).await else { return };
+    let mut read: Vec<ReadMark> = found
+        .flatten()
+        .filter(|c| c.timestamp() <= up_to && edit_of(c).is_none() && text_of(c, me).is_some_and(|(_, mine)| !mine))
+        .map(|c| ReadMark {
+            sender_aci: Some(c.metadata.sender.raw_uuid().to_string()),
+            timestamp: Some(c.timestamp()),
+            ..Default::default()
+        })
+        .collect();
+    read.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+    read.truncate(50);
+    let Some(last) = read.first().and_then(|r| r.timestamp) else { return };
+    // A failure is tried again the next time the chat is seen.
+    if manager.send_read_sync(read).await.is_ok() {
+        saved.told.insert(key.to_owned(), last);
+    }
 }
 
 /// presage's uuid type, named once here.
@@ -1536,6 +1620,26 @@ mod tests {
         msg.attachments.clear();
         msg.reaction = Some(Default::default());
         assert!(!editable_text(&msg));
+    }
+
+    #[test]
+    fn only_incoming_messages_are_unread() {
+        let mut s = Saved::load(&std::env::temp_dir().join("grapevine-unread-none"));
+        s.note_message("a", false, false, false);
+        s.note_message("a", false, false, false);
+        assert_eq!(s.unread.get("a"), Some(&2));
+        // An edit of one's own message from another device adds nothing and leaves the count.
+        s.note_message("a", true, true, false);
+        assert_eq!(s.unread.get("a"), Some(&2));
+        assert!(s.keep_unread("a", 1));
+        assert_eq!(s.unread.get("a"), Some(&1));
+        // Replying from another device means the chat was read there.
+        s.note_message("a", true, false, false);
+        assert_eq!(s.unread.get("a"), None);
+        s.note_message("a", false, false, true);
+        assert_eq!(s.unread.get("a"), None);
+        s.note_message("b", true, false, false);
+        assert_eq!(s.unread.get("b"), None);
     }
 
     #[test]

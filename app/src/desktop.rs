@@ -227,12 +227,16 @@ struct DeskApp {
     unread: u32,
     window_title: String,
     was_focused: bool,
+    /// The newest incoming message of each chat already reported as read.
+    read_told: std::collections::HashMap<String, u64>,
     signal: SignalHandle,
     signal_incoming: u64,
     view: View,
     filter: String,
     chat_filter: ChatFilter,
     compact: bool,
+    /// How large the interface is drawn, in percent.
+    ui_scale: u16,
     compose: String,
     image_draft: Option<ImageDraft>,
     photo_token: u64,
@@ -319,7 +323,7 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
             args;
         let sample_google = sample_google && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
@@ -348,6 +352,10 @@ impl DeskApp {
         // dark even when the resolved application palette is light.
         ctx.options_mut(|o| o.sync_window_theme = false);
         theme::apply(ctx, theme_choice);
+        // Settings > Display is the one place the size is chosen (not Ctrl with + and -).
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let ui_scale = scale_arg.unwrap_or_else(|| if screenshot.is_some() { 100 } else { theme::load_scale() });
+        theme::scale(ctx, ui_scale);
         let link_check = signal_link_check && screenshot.is_some() && !sample_chats;
         // Checks use a throwaway Signal folder (nothing is linked or sent there); the made-up
         // sample list doesn't start Signal at all.
@@ -423,12 +431,14 @@ impl DeskApp {
             unread: 0,
             window_title: APP_NAME.to_owned(),
             was_focused: false,
+            read_told: Default::default(),
             signal,
             signal_incoming: 0,
             view,
             filter: String::new(),
             chat_filter: ChatFilter::All,
             compact: screenshot.is_none() && theme::compact(),
+            ui_scale,
             compose,
             image_draft: None,
             photo_token: 0,
@@ -1010,14 +1020,16 @@ impl DeskApp {
         }
     }
 
-    fn theme_picker(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Theme").weak());
+    /// Settings > Display: the theme, the interface size and the spacing.
+    fn display_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        egui::Grid::new("display-settings").num_columns(2).spacing(egui::vec2(18.0, 12.0)).show(ui, |ui| {
+            ui.label("Theme");
             let mut choice = self.theme;
             egui::ComboBox::from_id_salt("theme-picker")
                 .selected_text(theme::THEMES[self.theme].name)
-                .width(ui.available_width().min(170.0))
+                .width(220.0)
+                .height(360.0)
                 .show_ui(ui, |ui| {
                     let system_dark = ui.ctx().theme() == egui::Theme::Dark;
                     for (i, t) in theme::THEMES.iter().enumerate() {
@@ -1042,11 +1054,33 @@ impl DeskApp {
             if choice != self.theme {
                 self.set_theme(ui.ctx(), choice);
             }
-            if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
-                theme::save_compact(self.compact);
+            ui.end_row();
+
+            ui.label("UI scaling");
+            let mut percent = self.ui_scale;
+            egui::ComboBox::from_id_salt("scale-picker")
+                .selected_text(format!("{percent}%"))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for p in theme::SCALES {
+                        ui.selectable_value(&mut percent, p, format!("{p}%"));
+                    }
+                });
+            if percent != self.ui_scale {
+                self.ui_scale = percent;
+                theme::scale(ui.ctx(), percent);
+                if self.screenshot.is_none() {
+                    theme::save_scale(percent);
+                }
             }
+            ui.end_row();
         });
-        ui.add_space(6.0);
+        ui.add_space(12.0);
+        if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
+            theme::save_compact(self.compact);
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Google Messages' own page has its own zoom buttons.").size(12.0).weak());
     }
 
     /// Ask the Google Messages page to be light or dark to match (it follows this when its
@@ -1352,20 +1386,24 @@ impl DeskApp {
         };
 
         let pal = self.palette(ui.ctx());
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(5.0);
-            draw_logo(ui, 28.0);
-            ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let any = protocols::ALL.iter().any(|p| self.is_on(p.source));
-                if any && primary_button(ui, pal, true, "+  New chat").on_hover_text("Start a new chat").clicked() {
-                    self.open_picker();
-                }
+        // As tall as a chat's header, so the line under it carries straight across.
+        let (top, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(5.0);
+                draw_logo(ui, 28.0);
+                ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let any = protocols::ALL.iter().any(|p| self.is_on(p.source));
+                    if any && primary_button(ui, pal, true, "+  New chat").on_hover_text("Start a new chat").clicked() {
+                        self.open_picker();
+                    }
+                });
             });
         });
-        ui.add_space(12.0);
-        ui.separator();
+        // Across the whole list, past its side margins.
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter().hline(top.expand2(egui::vec2(10.0, 0.0)).x_range(), top.max.y, line);
         ui.add_space(8.0);
         search_field(ui, &mut self.filter);
         ui.add_space(4.0);
@@ -1527,7 +1565,7 @@ impl DeskApp {
             Some(n) if n.chars().count() > (rect.width() / 6.5) as usize => 34.0,
             Some(_) => 18.0,
         };
-        let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 64.0));
+        let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_HEIGHT));
         let typed_lines = self.compose.split('\n').map(|l| 1 + l.chars().count() / 70).sum::<usize>().clamp(1, 5);
         let compose_h = 78.0
             + (typed_lines as f32 - 1.0) * 19.0
@@ -2265,9 +2303,10 @@ impl DeskApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let width = (ui.available_width() - 8.0) / 3.0;
+                    let width = (ui.available_width() - 12.0) / 4.0;
                     for (target, label) in [
                         (SettingsTab::MessagingApps, "Messaging Apps"),
+                        (SettingsTab::Display, "Display"),
                         (SettingsTab::Updates, "Updates"),
                         (SettingsTab::About, "About"),
                     ] {
@@ -2312,8 +2351,11 @@ impl DeskApp {
                             self.updates_panel(ui, pal);
                             return;
                         }
-                        self.theme_picker(ui);
-                        ui.add_space(4.0);
+                        if tab == SettingsTab::Display {
+                            self.display_panel(ui);
+                            return;
+                        }
+                        ui.add_space(6.0);
                         for p in protocols::ALL {
                             let mut on = self.is_on(p.source);
                             let (color, status) = self.status(p.source, blue);
@@ -2686,6 +2728,21 @@ impl DeskApp {
             }
         }
         self.was_focused = focused;
+        // A Signal chat that's on screen is read: the account's other devices are told.
+        if focused && self.screenshot.is_none() {
+            if let View::SignalChat(key) = &self.view {
+                let newest = {
+                    let s = self.signal.lock();
+                    (s.link == Link::Ready && s.open.as_ref() == Some(key))
+                        .then(|| s.messages.iter().filter(|m| !m.outgoing).map(|m| m.time_ms).max())
+                        .flatten()
+                };
+                if let Some(up_to) = newest.filter(|t| *t > self.read_told.get(key).copied().unwrap_or(0)) {
+                    self.read_told.insert(key.clone(), up_to);
+                    self.signal.send(Command::MarkRead { key: key.clone(), up_to });
+                }
+            }
+        }
 
         // Only services that are on count towards the title and the taskbar flash.
         let page_title = self.shared.lock().unwrap().page_title.clone();
@@ -3292,6 +3349,9 @@ fn draw_badge(p: &egui::Painter, c: Pos2, r: f32, source: Source) {
 /// A chat screen's header: the chat's picture with the service's badge, its name, a line
 /// saying what it is, and optionally a button on the right. Returns whether it was clicked.
 #[allow(clippy::too_many_arguments)]
+/// The height of a chat's header, and of the list's top beside it.
+const HEADER_HEIGHT: f32 = 64.0;
+
 fn chat_header(
     ui: &mut egui::Ui,
     header: Rect,
@@ -3667,7 +3727,7 @@ fn bubble(
     } else if pal.dark {
         (pal.received, ui.visuals().text_color())
     } else {
-        (pal.received, Color32::from_rgb(32, 33, 36))
+        (pal.received, pal.ink)
     };
     // A message of only a few emoji is shown big, as Signal does.
     let jumbo = m.text.chars().count() <= 12

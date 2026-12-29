@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use futures::{channel::oneshot, future, pin_mut, StreamExt};
+use presage::libsignal_service::proto::receipt_message;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
 use presage::libsignal_service::proto::data_message::{Quote, Reaction};
@@ -78,6 +79,84 @@ pub struct Chat {
     pub muted: bool,
 }
 
+/// How far a message this account sent has got, in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Status {
+    /// Not this account's message, or nothing is known.
+    #[default]
+    None,
+    Sending,
+    Sent,
+    Delivered,
+    Read,
+}
+
+/// Who a message has reached and who has read it, from Signal's receipts.
+#[derive(Default)]
+struct Reached {
+    delivered: HashSet<uuid_type::Uuid>,
+    read: HashSet<uuid_type::Uuid>,
+}
+
+/// Notes a delivery or read receipt against the messages (by their sent time) it names.
+/// A read (or viewed) message was delivered too, whichever receipt arrives first.
+fn note_receipt(seen: &mut HashMap<u64, Reached>, from: uuid_type::Uuid, body: &ContentBody) {
+    let ContentBody::ReceiptMessage(r) = body else { return };
+    let read = matches!(r.r#type(), receipt_message::Type::Read | receipt_message::Type::Viewed);
+    for target in &r.timestamp {
+        let reached = seen.entry(*target).or_default();
+        reached.delivered.insert(from);
+        if read {
+            reached.read.insert(from);
+        }
+    }
+}
+
+/// A sent message's status from the receipts for any of its `times` (an edit has its own), and
+/// for a group (`others` members besides this account) how many that is.
+fn status_of(seen: &HashMap<u64, Reached>, times: &[u64], group: bool, others: usize) -> (Status, String) {
+    let mut delivered: HashSet<uuid_type::Uuid> = HashSet::new();
+    let mut read: HashSet<uuid_type::Uuid> = HashSet::new();
+    for reached in times.iter().filter_map(|t| seen.get(t)) {
+        delivered.extend(&reached.delivered);
+        read.extend(&reached.read);
+    }
+    let (status, word, n) = if !read.is_empty() {
+        (Status::Read, "Read", read.len())
+    } else if !delivered.is_empty() {
+        (Status::Delivered, "Delivered", delivered.len())
+    } else {
+        return (Status::Sent, "Sent".into());
+    };
+    let note = if group { format!("{word} by {n} of {}", others.max(n)) } else { word.into() };
+    (status, note)
+}
+
+/// The receipts for messages sent to a chat since `oldest`. Signal keeps each one in the chat
+/// of the person who sent it, so a group's are found in its members' own chats.
+async fn receipts(manager: &Mgr, thread: &Thread, me: &uuid_type::Uuid, oldest: u64) -> (HashMap<u64, Reached>, usize) {
+    let people: Vec<ServiceId> = match thread {
+        Thread::Contact(id) => vec![*id],
+        Thread::Group(key) => manager.store().group(*key).await.ok().flatten().map(|g| {
+            g.members.iter().map(|m| ServiceId::Aci(m.aci)).filter(|id| id.raw_uuid() != *me).collect()
+        }).unwrap_or_default(),
+    };
+    let mut seen = HashMap::new();
+    // A recipient's clock may be a little behind this account's.
+    let since = oldest.saturating_sub(24 * 60 * 60 * 1000);
+    for id in &people {
+        let params = MessagesQueryParams::from(since..).limit(2000);
+        let Ok(iter) = manager.store().messages(&Thread::Contact(*id), params).await else { continue };
+        for c in iter.flatten() {
+            let from = c.metadata.sender.raw_uuid();
+            if from != *me {
+                note_receipt(&mut seen, from, &c.body);
+            }
+        }
+    }
+    (seen, people.len())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Message {
     pub photos: Vec<crate::photo::Photo>,
@@ -86,6 +165,9 @@ pub struct Message {
     pub edited: bool,
     pub time_ms: u64,
     pub outgoing: bool,
+    /// For this account's messages: how far it got, and the words for that.
+    pub status: Status,
+    pub status_note: String,
     /// Who wrote it (groups only; empty otherwise).
     pub sender: String,
     pub text: String,
@@ -413,6 +495,8 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
     let mut saved = Saved::load(dir);
     let mut open: Option<String> = None;
     let dirty = Rc::new(Cell::new(true));
+    // A receipt arrived: the open chat is read again on the next tick, once for a burst.
+    let mut receipts_changed = false;
     let names = Rc::new(RefCell::new(Names::default()));
 
     // Fetch contacts and groups from Signal's storage service (where the phone keeps them),
@@ -458,6 +542,10 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                 tokio::select! {
                     item = stream.next() => match item {
                         Some(Received::Content(content)) => {
+                            if matches!(content.body, ContentBody::ReceiptMessage(_)) {
+                                receipts_changed = true;
+                                continue;
+                            }
                             let Ok(thread) = Thread::try_from(&*content) else { continue };
                             let Some((_, outgoing)) = text_of(&content, &me) else {
                                 // A reaction: show it on the open chat's message.
@@ -513,6 +601,11 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                         }
                     },
                     _ = tick.tick() => {
+                        if std::mem::take(&mut receipts_changed) {
+                            if let Some(key) = open.clone() {
+                                load_messages(&manager, &key, &me, &names, ui).await;
+                            }
+                        }
                         if dirty.replace(false) {
                             refresh_chats(&manager, &saved, &names, ui).await;
                         }
@@ -863,6 +956,11 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
         let s = ui.state.lock().unwrap_or_else(|e| e.into_inner());
         s.messages.iter().flat_map(|m| m.photos.iter().cloned()).collect()
     };
+    let oldest = contents.iter().filter(|c| text_of(c, me).is_some_and(|(_, out)| out)).map(|c| c.timestamp()).min();
+    let (seen, others) = match oldest {
+        Some(oldest) => receipts(manager, &thread, me, oldest).await,
+        None => Default::default(),
+    };
     let mut out = Vec::with_capacity(contents.len());
     let mut names = names.borrow_mut();
     for c in &contents {
@@ -926,7 +1024,13 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             attachment_only = !photos.is_empty() && photos.len() == dm.attachments.len()
                 && dm.body.as_deref().unwrap_or_default().trim().is_empty();
         }
-        out.push(Message { photos, attachment_only, editable, edited: revision.is_some(), time_ms, outgoing, sender, text, reactions, mine, author, quote, link });
+        let (status, status_note) = if outgoing {
+            let edit_time = revision.map_or(time_ms, |r| r.timestamp());
+            status_of(&seen, &[time_ms, edit_time], group, others)
+        } else {
+            Default::default()
+        };
+        out.push(Message { photos, attachment_only, editable, edited: revision.is_some(), time_ms, outgoing, status, status_note, sender, text, reactions, mine, author, quote, link });
     }
     let key = key.to_owned();
     ui.update(|s| {
@@ -1295,6 +1399,32 @@ mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receipt(read: bool, targets: &[u64]) -> ContentBody {
+        let kind = if read { receipt_message::Type::Read } else { receipt_message::Type::Delivery };
+        ContentBody::ReceiptMessage(presage::libsignal_service::proto::ReceiptMessage {
+            r#type: Some(kind.into()),
+            timestamp: targets.to_vec(),
+        })
+    }
+
+    #[test]
+    fn receipts_give_sent_messages_their_status() {
+        let (ann, bob) = (uuid_type::Uuid::from_u128(1), uuid_type::Uuid::from_u128(2));
+        let mut seen = HashMap::new();
+        // Read arrives before delivery for message 20; 30 only reaches; 10 has nothing.
+        note_receipt(&mut seen, ann, &receipt(true, &[20]));
+        note_receipt(&mut seen, ann, &receipt(false, &[20, 30]));
+        assert_eq!(status_of(&seen, &[10], false, 1), (Status::Sent, "Sent".into()));
+        assert_eq!(status_of(&seen, &[20], false, 1), (Status::Read, "Read".into()));
+        assert_eq!(status_of(&seen, &[30], false, 1), (Status::Delivered, "Delivered".into()));
+        // An edited message counts receipts for the original and for the edit.
+        assert_eq!(status_of(&seen, &[10, 30], false, 1).0, Status::Delivered);
+        // Groups say how many.
+        note_receipt(&mut seen, bob, &receipt(false, &[20]));
+        assert_eq!(status_of(&seen, &[20], true, 3), (Status::Read, "Read by 1 of 3".into()));
+        assert_eq!(status_of(&seen, &[30], true, 3), (Status::Delivered, "Delivered by 1 of 3".into()));
+    }
 
     #[test]
     fn photo_requires_supported_type_size_and_credentials() {

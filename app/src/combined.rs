@@ -82,6 +82,8 @@ pub fn parse_google_report(body: &str) -> Vec<GoogleChat> {
 pub struct GoogleItem {
     pub divider: bool,
     pub outgoing: bool,
+    /// What the page shows about this account's message.
+    pub status: signal::Status,
     /// In group chats, who sent it.
     pub sender: String,
     pub text: String,
@@ -106,7 +108,7 @@ pub struct GoogleConv {
 }
 
 /// Reads "<id>|<found>|<records>": records split by \x1e, fields by \x1f (kind, sent, sender,
-/// text, time, media, and then optionally the quoted message and the message's key, followed by JPEG thumbnails).
+/// text, time, media (sent is "0" or "1", with p, s, d or r for the status), and then optionally the quoted message and the message's key, followed by JPEG thumbnails).
 pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
     let mut parts = body.splitn(3, '|');
     let id = parts.next()?;
@@ -125,7 +127,15 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
             }
             let item = GoogleItem {
                 divider: f[0] == "d",
-                outgoing: f[1] == "1",
+                // "1" is sent by this account; a letter after it is the page's status mark.
+                outgoing: f[1].starts_with('1'),
+                status: match f[1] {
+                    "1p" => signal::Status::Sending,
+                    "1s" => signal::Status::Sent,
+                    "1d" => signal::Status::Delivered,
+                    "1r" => signal::Status::Read,
+                    _ => signal::Status::None,
+                },
                 sender: f[2].trim().to_owned(),
                 text: f[3].trim().to_owned(),
                 time: f[4].trim().to_owned(),
@@ -307,6 +317,17 @@ pub fn parse_google_time(text: &str, now: DateTime<Local>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_status_comes_with_the_sent_field() {
+        let body = "c1|1|m\x1f1r\x1f\x1fa\x1f9:00 AM\x1f\x1f\x1fk1\x1em\x1f1d\x1f\x1fb\x1f\x1f\x1e\
+                    m\x1f1s\x1f\x1fc\x1f\x1f\x1em\x1f1\x1f\x1fd\x1f\x1f\x1em\x1f0\x1f\x1fe\x1f\x1f\x1em\x1f1r\x1f\x1f\x1f\x1fPhoto\x1f\x1fk6\x1fAAAA";
+        let c = parse_google_messages(body).unwrap();
+        let got: Vec<_> = c.items.iter().map(|i| (i.outgoing, i.status)).collect();
+        use signal::Status::*;
+        assert_eq!(got, [(true, Read), (true, Delivered), (true, Sent), (true, None), (false, None), (true, Read)]);
+        assert_eq!((c.items[5].key.as_str(), c.items[5].photos.len()), ("k6", 1));
+    }
 
     fn now() -> DateTime<Local> {
         // Wednesday 2026-12-23 15:00 local

@@ -350,6 +350,18 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   const quoteEl = w => w.querySelector('mws-reply-message-part, mws-message-reply, mws-reply-preview, ' +
     '[data-e2e-reply-preview], [class*="reply-preview"], [class*="quoted-message"], [class*="reply-message"]');
   // How the page names a message, so a reply can find it again after more arrive.
+  // The status Messages shows under a sent message: p sending, s sent, d delivered, r read.
+  // It shows one on only some messages. An SMS says "SMS" or "MMS" in place of the sent icon.
+  const statusOf = w => {
+    const el = w.querySelector('mws-message-status');
+    if (!el) return '';
+    const has = name => !!el.querySelector('[data-e2e-' + name + '-status-icon]');
+    const words = el.textContent || '';
+    if (has('read') || /\bread\b/i.test(words)) return 'r';
+    if (has('delivered')) return 'd';
+    if (has('sent') || /\b[SM]MS\b/.test(words)) return 's';
+    return has('sending') ? 'p' : '';
+  };
   const msgKey = w => {
     const inner = w.querySelector('[data-e2e-message-id], [msg-id], [data-message-id]');
     const k = w.getAttribute('msg-id') || w.getAttribute('data-message-id') || w.getAttribute('data-e2e-message-id') ||
@@ -405,7 +417,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (text === clean(time)) text = '';
       }
       if (!text && !media) return;
-      out.push(['m', outgoing ? '1' : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
+      out.push(['m', outgoing ? '1' + statusOf(w) : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
     });
     return id + '|1|' + out.reverse().join('\x1e');
   };

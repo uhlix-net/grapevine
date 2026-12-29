@@ -20,6 +20,7 @@ mod protocols;
 mod shell;
 mod signal;
 mod theme;
+mod update;
 mod desktop;
 
 pub const APP_NAME: &str = "Grapevine";
@@ -961,6 +962,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     MessagingApps,
+    Updates,
     About,
 }
 
@@ -1127,7 +1129,9 @@ fn main() {
         show_photo: args.iter().any(|a| a == "--show-photo"),
         show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
         show_contacts: args.iter().any(|a| a == "--show-contacts"),
-        settings_tab: if args.iter().any(|a| a == "--show-about") {
+        settings_tab: if args.iter().any(|a| a == "--show-updates") {
+            Some(SettingsTab::Updates)
+        } else if args.iter().any(|a| a == "--show-about") {
             Some(SettingsTab::About)
         } else if args.iter().any(|a| a == "--show-options") {
             Some(SettingsTab::MessagingApps)

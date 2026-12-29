@@ -22,6 +22,10 @@ endorsed by Google or Signal.
 Linux details are in [app/packaging/linux/README.md](app/packaging/linux/README.md); build rules in
 [AGENTS.md](AGENTS.md).
 
+## Updates
+
+Grapevine checks GitHub for a newer release when it starts, and from **Settings > Updates**. It installs one only when you ask, then restarts.
+
 ## License
 
 AGPL-3.0-only (see [LICENSE](LICENSE)), because Grapevine links the Signal libraries.

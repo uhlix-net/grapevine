@@ -1,6 +1,6 @@
 [package]
 name = "grapevine"
-version = "0.5.0"
+version = "0.5.1-rc2"
 edition = "2021"
 build = "src/icon_build.rs"
 description = "Grapevine: a tiny native window for Google Messages for Web and Signal, using the web engine the system already has (WebView2 on Windows, WebKitGTK on Linux)."
@@ -17,11 +17,15 @@ path = "src/main.rs"
 # Fedora). packaging/linux/el9/Cargo.toml builds the same code against WebKitGTK 4.0 with
 # the webkit40 feature (Red Hat Enterprise Linux 9 and its rebuilds).
 webkit40 = []
+# Test builds only: lets GRAPEVINE_UPDATE_FEED point the updater at a local feed.
+update-test = []
 
 [dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 png = "0.18"
 base64 = "0.22"
+# Checks a downloaded update against the release's SHA256SUMS.
+sha2 = "0.10"
 
 # "clipboard": copy and paste in the app's own text boxes.
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
@@ -62,6 +66,7 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "x11", "default_fonts"] }
 x11 = { version = "2", features = ["xlib"] }
+libc = "0.2"
 gtk = "0.19"
 webkit2gtk = { version = "3", features = ["v2_38"] }
 

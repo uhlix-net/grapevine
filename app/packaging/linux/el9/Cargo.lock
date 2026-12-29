@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "grapevine"
-version = "0.5.0"
+version = "0.5.1-rc2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2029,6 +2029,7 @@ dependencies = [
  "futures",
  "gtk",
  "image",
+ "libc",
  "libsqlite3-sys",
  "png",
  "presage",
@@ -2037,6 +2038,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
  "url",

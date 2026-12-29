@@ -42,7 +42,7 @@ cp /work/packaging/linux/grapevine.desktop /work/packaging/linux/grapevine.metai
 echo "== [$VARIANT] packaging RPM"
 rpmbuild -bb /work/packaging/linux/grapevine.spec \
   --define "_topdir /rpm" \
-  --define "app_version $VERSION" \
+  --define "app_version ${VERSION/-/\~}" \
   --define "build_number $(tr -d '[:space:]' </work/src/build_number)" >/dev/null
 
 mkdir -p /work/dist

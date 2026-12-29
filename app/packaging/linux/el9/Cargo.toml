@@ -2,7 +2,7 @@
 # (and AlmaLinux / Rocky Linux / Oracle Linux 9). Used by packaging/linux/build-rpm.sh.
 [package]
 name = "grapevine"
-version = "0.5.0"
+version = "0.5.1-rc1"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -13,11 +13,15 @@ path = "../../../src/main.rs"
 [features]
 default = ["webkit40"]
 webkit40 = []
+# Test builds only: lets GRAPEVINE_UPDATE_FEED point the updater at a local feed.
+update-test = []
 
 [dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 png = "0.18"
 base64 = "0.22"
+# Checks a downloaded update against the release's SHA256SUMS.
+sha2 = "0.10"
 
 # "clipboard": copy and paste in the app's own text boxes.
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
@@ -43,6 +47,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "x11", "default_fonts"] }
 x11 = { version = "2", features = ["xlib"] }
+libc = "0.2"
 gtk = "0.15"
 webkit2gtk = { version = "0.18", features = ["v2_28"] }
 

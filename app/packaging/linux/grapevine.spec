@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Tue Dec 29 2026 Grapevine builder - 0.5.1~rc1-25
+- Check for updates at startup and from Settings, install them and restart.
+
 * Mon Dec 28 2026 Grapevine builder - 0.5.0-24
 - First public release.
 

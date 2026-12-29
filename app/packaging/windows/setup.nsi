@@ -18,6 +18,7 @@ Unicode true
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ICON "..\..\src\icons\grapevine-v2.ico"
 Name "${NAME}"
@@ -77,6 +78,16 @@ Section "Application"
   SetShellVarContext all
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\grapevine.exe"
   CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\grapevine.exe"
+
+  ; The app updates itself with "/S /UPDATE": start the new version when done.
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    ${IfNot} ${Errors}
+      Call Launch
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 ; Chats and pairing live in %LOCALAPPDATA%\Grapevine and are kept.

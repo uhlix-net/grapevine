@@ -2,6 +2,7 @@
 
 mod newchat;
 mod setup;
+mod updates;
 use newchat::Picker;
 use setup::Setup;
 use std::path::PathBuf;
@@ -282,6 +283,11 @@ struct DeskApp {
     enabled: Enabled,
     setup: Option<Setup>,
     settings_tab: Option<SettingsTab>,
+    updater: crate::update::Updater,
+    /// The update prompt may show (until "Later", or the Updates tab takes over).
+    update_prompt: bool,
+    /// Closing to let an installed update start.
+    closing: bool,
     /// A service whose "Start over" is waiting to be confirmed.
     confirm_reset: Option<Source>,
     /// A Signal worker that was asked to stop, and whether its data is forgotten once it has.
@@ -362,6 +368,12 @@ impl DeskApp {
         } else {
             None
         };
+        let updater = crate::update::Updater::new(ctx);
+        // Checks and samples stay offline.
+        if screenshot.is_none() && !sample_chats && settings_tab.is_none() {
+            crate::update::tidy();
+            updater.check();
+        }
         let mut view = if setup.is_none() && enabled.is_on(Source::Messages) { View::Web } else { View::Home };
         // Checks never go online for previews.
         let previews = Previews::new(ctx, screenshot.is_some());
@@ -447,6 +459,9 @@ impl DeskApp {
             enabled,
             setup,
             settings_tab,
+            updater,
+            update_prompt: true,
+            closing: false,
             confirm_reset: None,
             signal_stopping: None,
             // The sample Signal chat shows a reply being written, for the check picture.
@@ -1586,7 +1601,7 @@ impl DeskApp {
         let id = egui::Id::unique("chat-compose");
         let mut just_pasted = false;
         let unobstructed = self.settings_tab.is_none() && self.editing.is_none() && self.viewer.is_none()
-            && self.setup.is_none();
+            && self.setup.is_none() && !self.update_prompt_showing();
         let unclaimed = ui.memory(|m| m.focused().is_none());
         let paste = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PasteImage(_) | egui::Event::Paste(_))));
         // Restore focus before TextEdit processes the first input frame, including
@@ -2233,9 +2248,10 @@ impl DeskApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let width = (ui.available_width() - 4.0) / 2.0;
+                    let width = (ui.available_width() - 8.0) / 3.0;
                     for (target, label) in [
                         (SettingsTab::MessagingApps, "Messaging Apps"),
+                        (SettingsTab::Updates, "Updates"),
                         (SettingsTab::About, "About"),
                     ] {
                         let active = target == tab;
@@ -2273,6 +2289,11 @@ impl DeskApp {
                     .show(ui, |ui| {
                         if tab == SettingsTab::About {
                             about_panel(ui, pal, height);
+                            return;
+                        }
+                        if tab == SettingsTab::Updates {
+                            self.update_prompt = false;
+                            self.updates_panel(ui, pal);
                             return;
                         }
                         self.theme_picker(ui);
@@ -2732,6 +2753,9 @@ impl eframe::App for DeskApp {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "linux")]
         crate::linux::pump(&ctx);
+        if self.close_for_update(&ctx) {
+            return;
+        }
         let pal = self.palette(&ctx);
         let (bar_fill, list_fill) = (pal.bar, pal.list);
 
@@ -2919,7 +2943,7 @@ impl eframe::App for DeskApp {
         let mode: u8 = match self.view {
             // The new-chat picker: the page is out of the way, running if it's being read.
             _ if self.picker.is_some() => if self.picker_uses_page() { 2 } else { 0 },
-            View::Web if self.page_ready(&ctx) && self.settings_tab.is_none()
+            View::Web if self.page_ready(&ctx) && self.settings_tab.is_none() && !self.update_prompt_showing()
                 && !matches!(self.setup, Some(Setup::Checking | Setup::Choose | Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
             _ if self.google_action.is_some() => 2,
@@ -3016,6 +3040,7 @@ impl eframe::App for DeskApp {
         });
         self.picker_dialog(&ctx);
         self.setup_dialog(&ctx);
+        self.update_dialog(&ctx);
         if let Some(tab) = self.settings_tab {
             self.settings_dialog(&ctx, tab);
         }

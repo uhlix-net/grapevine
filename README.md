@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/release-0.5.0.png" alt="Grapevine 0.5.0" width="100%">
+</p>
+
 # Grapevine
 
 Google Messages and Signal in one desktop window, for Windows, Linux and macOS.

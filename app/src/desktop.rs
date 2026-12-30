@@ -1326,7 +1326,7 @@ impl DeskApp {
         if let Some(started) = self.archive_reading {
             if let Some((state, detail)) = opened {
                 self.archived_chosen(&state, &detail);
-            } else if result.is_some() || started.elapsed() > Duration::from_secs(20) {
+            } else if result.is_some() || started.elapsed() > Duration::from_secs(30) {
                 self.archive_reading = None;
                 if self.archive_chosen.is_some() {
                     self.archived_chosen("fail", "no answer from the page");

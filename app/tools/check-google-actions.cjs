@@ -86,15 +86,18 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                     if (setup === "ignored") return;
                     const box = document.createElement("mw-archived-conversations");
                     box.setAttribute("data-e2e-archived-conversations", "");
-                    if (setup !== "empty") for (const [name, time] of [["Old Friend", "Dec 3"], ["Gym", "Nov 1"]]) {
+                    const fill = () => { for (const [name, time] of [["Old Friend", "Dec 3"], ["Gym", "Nov 1"]]) {
                         box.insertAdjacentHTML("beforeend", `<div data-e2e-archived-conversation><h2 data-e2e-archived-conversation-name>${name}</h2>` +
                             `<mws-conversation-snippet>bye</mws-conversation-snippet><mws-relative-timestamp>${time}</mws-relative-timestamp>` +
                             '<button data-e2e-unarchive-button>Unarchive</button></div>');
-                    }
-                    box.querySelectorAll("[data-e2e-archived-conversation]").forEach(row => {
+                    } };
+                    const wire = () => box.querySelectorAll("[data-e2e-archived-conversation]").forEach(row => {
                         row.querySelector("h2").onclick = () => { if (setup !== "dead") { history.pushState({}, "", "/web/conversations/xyz"); box.remove(); } };
                         row.querySelector("button").onclick = () => row.remove();
                     });
+                    // "slow": the rows arrive from the phone some seconds after the box.
+                    if (setup === "slow") setTimeout(() => { fill(); wire(); }, 5000);
+                    else if (setup !== "empty") { fill(); wire(); }
                     document.body.append(box);
                 };
                 document.body.append(a);
@@ -110,6 +113,7 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
         assert.deepEqual(await archive("empty", list), ["archivelist|ok|"]);
         assert.deepEqual(await archive("two", list),
             ["archivelist|ok|archived~0\x1fOld Friend\x1fbye\x1fDec 3\x1f0\x1earchived~1\x1fGym\x1fbye\x1fNov 1\x1f0"]);
+        assert.match((await archive("slow", list))[0], /^archivelist\|ok\|archived~0\x1fOld Friend/);
         assert.deepEqual(await archive("two", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|ok|xyz"]);
         assert.deepEqual(await archive("dead", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|fail|clicking it didn't open it"]);
         assert.deepEqual(await archive("two", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|unarchived|"]);

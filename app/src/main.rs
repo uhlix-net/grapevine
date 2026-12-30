@@ -245,15 +245,19 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       }
       hit.click();
     }
+    // The rows come from the phone and can take several seconds. Go by the clock: a page out
+    // of sight may have its timers slowed.
     let last = -1, stable = 0;
-    for (let i = 0; i < 60; i++) {
+    const started = Date.now();
+    while (Date.now() - started < 18000) {
       await sleep(150);
       if (!archivedBox()) continue;
       const n = archivedRows().length;
       stable = n === last ? stable + 1 : 0;
       last = n;
-      // Empty only when it stays empty.
-      if (n ? stable >= 3 : stable >= 10) return '';
+      if (n && stable >= 3) return '';
+      // Empty only when it stays empty a long while.
+      if (!n && Date.now() - started > 12000) return '';
     }
     return archivedBox() ? 'the list kept changing' : "Google's archived list didn't open";
   };
@@ -272,6 +276,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     archiveBusy = false;
   };
   window.__smsDeskArchived = () => withArchived('archivelist', async post => {
+    // Kept for an empty answer too, in case the rows are there in some other form.
+    if (!archivedRows().length) archiveLayout('empty', '');
     post('ok', archivedRows().map((row, i) => ['archived~' + i, rowName(row),
       rowPart(row, 'mws-conversation-snippet'), rowTime(row), '0'].join('\x1f')).join('\x1e'));
   });

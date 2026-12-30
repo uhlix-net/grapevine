@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc12-36
+- Waits for Google's archived chats to arrive from the phone.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc11-35
 - Reads Google's archived chats from the box it shows them in; open and unarchive from the list.
 

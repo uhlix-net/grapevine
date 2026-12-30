@@ -164,6 +164,8 @@ const LIST_READY_WAIT: Duration = Duration::from_secs(4);
 enum RowAction {
     /// Run this entry of the conversation's own menu on the Google Messages page.
     Google(&'static str),
+    /// Show the chat in Google Messages' own page.
+    GooglePage,
     SignalDelete,
     SignalArchive(bool),
     SignalMute(bool),
@@ -227,6 +229,9 @@ struct DeskApp {
     last_bounds: Option<[i32; 4]>,
     /// Where the page is: 0 hidden, 1 showing in the main area, 2 running out of sight.
     web_mode: u8,
+    /// Windows: the page's window has been shown (it then stays shown, out of sight).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    web_shown: bool,
     zoom_index: usize,
     unread: u32,
     window_title: String,
@@ -438,6 +443,7 @@ impl DeskApp {
             webview_error: None,
             last_bounds: None,
             web_mode: 0,
+            web_shown: false,
             zoom_index: 4,
             unread: 0,
             window_title: APP_NAME.to_owned(),
@@ -722,6 +728,7 @@ impl DeskApp {
         match result {
             Ok(webview) => {
                 self.web_mode = 0;
+                self.web_shown = false;
                 #[cfg(windows)]
                 if self.screenshot.is_some() {
                     // The check run says whether real typing's channel answers.
@@ -846,6 +853,7 @@ impl DeskApp {
             let _ = wv.focus_parent();
         }
         self.web_mode = 0;
+        self.web_shown = false;
         self.webview_error = None;
         self.last_bounds = None;
         self.hide_sent = None;
@@ -1139,6 +1147,10 @@ impl DeskApp {
     fn row_action(&mut self, row: &Row, action: RowAction) {
         let key = row.key.clone();
         match action {
+            RowAction::GooglePage => {
+                self.open_row(row);
+                self.show_web();
+            }
             RowAction::Google(act) => {
                 if act == "read" {
                     let mut s = self.shared.lock().unwrap();
@@ -1932,7 +1944,7 @@ impl DeskApp {
             (true, false) => "Signal group · not connected",
             (false, false) => "Signal · not connected",
         };
-        chat_header(ui, header, pal, &name, group, Source::Signal, what, None);
+        chat_header(ui, header, pal, &name, group, Source::Signal, what);
 
         // Messages, newest at the bottom.
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
@@ -2074,7 +2086,8 @@ impl DeskApp {
         let notice = self.google_notice.clone();
         let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
         let what = if group { "Google Messages group · SMS/RCS" } else { "Google Messages · SMS/RCS" };
-        let mut open_page = chat_header(ui, header, pal, &name, group, Source::Messages, what, Some("Open in Google's page"));
+        chat_header(ui, header, pal, &name, group, Source::Messages, what);
+        let mut open_page = false;
         let previews = self.previews.clone();
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
@@ -2096,7 +2109,7 @@ impl DeskApp {
                         ui.ctx().request_repaint_after(timeout - elapsed);
                     }
                     let waiting = if elapsed >= timeout {
-                        "This chat couldn't be read here. Use \"Open in Google's page\" above to see it."
+                        "This chat couldn't be read here. Choose \"Open in Google's page\" from the ⋮ menu beside its name in the list."
                     } else {
                         "Loading…"
                     };
@@ -2189,22 +2202,6 @@ impl DeskApp {
                                 from_end: c.items[i + 1..].iter().filter(|x| !x.divider).count(),
                             });
                             self.focus_compose = true;
-                        }
-                        if !it.media.is_empty() {
-                            // Keep access to the original and to unsupported files.
-                            let layout = if it.outgoing {
-                                egui::Layout::right_to_left(egui::Align::Min)
-                            } else {
-                                egui::Layout::left_to_right(egui::Align::Min)
-                            };
-                            ui.with_layout(layout, |ui| {
-                                ui.add_space(8.0);
-                                let b = egui::Button::new(egui::RichText::new("View in Google's page").size(11.5).color(pal.accent))
-                                    .frame(false);
-                                if ui.add(b).clicked() {
-                                    open_page = true;
-                                }
-                            });
                         }
                         if !stamp.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
@@ -3123,23 +3120,46 @@ impl eframe::App for DeskApp {
                 // Take the keyboard away from the page before it leaves.
                 let _ = wv.focus_parent();
             }
-            // A page being hidden stays where it is: moving it first would flash it on screen.
-            if mode != 0 && (mode != self.web_mode || resized) {
-                // Out of sight is off the window's left edge at the same size, so it lays out as normal.
-                let place = if mode == 2 { [-(px[2] + 200), px[1], px[2], px[3]] } else { px };
-                let _ = wv.set_bounds(web_bounds(place));
-            }
-            if mode != self.web_mode {
-                #[cfg(target_os = "linux")]
-                wv.set_background(mode == 2);
-                let _ = wv.set_visible(mode != 0);
-                #[cfg(windows)]
-                if mode == 2 {
-                    // Showing the off-screen WebView2 child can reclaim keyboard focus.
-                    let _ = wv.focus_parent();
+            // Windows repaints the app around a child window that is shown or hidden, which
+            // flickers on every change of chat. So its window stays shown, parked out of sight,
+            // and only the page inside is told whether it is visible.
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows;
+                if mode != self.web_mode || resized {
+                    let place = if mode == 1 { px } else { [-(px[2] + 200), px[1], px[2], px[3]] };
+                    let _ = wv.set_bounds(web_bounds(place));
                 }
-                if mode == 1 && self.screenshot.is_none() {
-                    let _ = wv.focus();
+                if mode != self.web_mode {
+                    if !self.web_shown {
+                        let _ = wv.set_visible(true);
+                        self.web_shown = true;
+                    }
+                    let _ = unsafe { wv.controller().SetIsVisible(mode != 0) };
+                    if mode == 2 {
+                        // Showing the off-screen page can reclaim keyboard focus.
+                        let _ = wv.focus_parent();
+                    }
+                    if mode == 1 && self.screenshot.is_none() {
+                        let _ = wv.focus();
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                // A page being hidden stays where it is: moving it first would flash it on screen.
+                if mode != 0 && (mode != self.web_mode || resized) {
+                    // Out of sight is off the window's left edge at the same size, so it lays out as normal.
+                    let place = if mode == 2 { [-(px[2] + 200), px[1], px[2], px[3]] } else { px };
+                    let _ = wv.set_bounds(web_bounds(place));
+                }
+                if mode != self.web_mode {
+                    #[cfg(target_os = "linux")]
+                    wv.set_background(mode == 2);
+                    let _ = wv.set_visible(mode != 0);
+                    if mode == 1 && self.screenshot.is_none() {
+                        let _ = wv.focus();
+                    }
                 }
             }
         }
@@ -3337,6 +3357,8 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
             } else {
                 item(ui, "Mark as unread", RowAction::Google("unread"));
             }
+            ui.separator();
+            item(ui, "Open in Google's page", RowAction::GooglePage);
         }
         Source::Signal => {
             item(ui, "Delete", RowAction::SignalDelete);
@@ -3505,10 +3527,8 @@ fn chat_header(
     group: bool,
     source: Source,
     what: &str,
-    button: Option<&str>,
-) -> bool {
+) {
     ui.painter().rect_filled(header, 0.0, pal.list);
-    let mut clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(egui::vec2(24.0, 0.0))), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
@@ -3517,8 +3537,7 @@ fn chat_header(
             let bc = r.center() + egui::vec2(14.0, 14.0);
             ui.painter().circle_filled(bc, 8.5, pal.list);
             draw_badge(ui.painter(), bc, 6.5, source);
-            let reserve = if button.is_some() { 175.0 } else { 0.0 };
-            let width = (ui.available_width() - reserve).max(64.0);
+            let width = ui.available_width().max(64.0);
             let (text, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
             for (label, font, color, y) in [
                 (name, FontId::new(16.0, bold()), ui.visuals().strong_text_color(), 0.0),
@@ -3527,17 +3546,10 @@ fn chat_header(
                 let galley = one_line(ui.painter(), label, font, color, width);
                 ui.painter().galley(text.min + egui::vec2(0.0, y), galley, color);
             }
-            if let Some(label) = button {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(egui::RichText::new(label).size(12.5)).corner_radius(14).min_size(egui::vec2(0.0, 28.0));
-                    clicked = ui.add(b).on_hover_text("Show this chat in Google Messages' own page (pictures, files, settings)").clicked();
-                });
-            }
         });
     });
     let line = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter().hline(header.x_range(), header.max.y, line);
-    clicked
 }
 
 /// A small "reply" arrow: up from the bottom right, then curving left to an arrowhead.

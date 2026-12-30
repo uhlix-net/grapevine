@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Tue Dec 29 2026 Grapevine builder - 0.5.1~rc7-31
+- Open in Google's page moved to the chat menu; less flicker between chats on Windows.
+
 * Tue Dec 29 2026 Grapevine builder - 0.5.1~rc6-30
 - Blink while messages are unread; say when Google Messages is active elsewhere.
 

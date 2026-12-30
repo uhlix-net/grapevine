@@ -2,7 +2,7 @@
 # (and AlmaLinux / Rocky Linux / Oracle Linux 9). Used by packaging/linux/build-rpm.sh.
 [package]
 name = "grapevine"
-version = "0.5.1-rc6"
+version = "0.5.1-rc7"
 edition = "2021"
 license = "AGPL-3.0-only"
 

@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc8-32
+- A chat no longer jumps to earlier messages while its pictures and previews load.
+
 * Tue Dec 29 2026 Grapevine builder - 0.5.1~rc7-31
 - Open in Google's page moved to the chat menu; less flicker between chats on Windows.
 

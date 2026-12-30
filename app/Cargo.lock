@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "grapevine"
-version = "0.5.1-rc7"
+version = "0.5.1-rc8"
 dependencies = [
  "arboard",
  "base64 0.22.1",

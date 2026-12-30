@@ -229,9 +229,6 @@ struct DeskApp {
     last_bounds: Option<[i32; 4]>,
     /// Where the page is: 0 hidden, 1 showing in the main area, 2 running out of sight.
     web_mode: u8,
-    /// Windows: the page's window has been shown (it then stays shown, out of sight).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    web_shown: bool,
     zoom_index: usize,
     unread: u32,
     window_title: String,
@@ -443,7 +440,6 @@ impl DeskApp {
             webview_error: None,
             last_bounds: None,
             web_mode: 0,
-            web_shown: false,
             zoom_index: 4,
             unread: 0,
             window_title: APP_NAME.to_owned(),
@@ -728,7 +724,6 @@ impl DeskApp {
         match result {
             Ok(webview) => {
                 self.web_mode = 0;
-                self.web_shown = false;
                 #[cfg(windows)]
                 if self.screenshot.is_some() {
                     // The check run says whether real typing's channel answers.
@@ -853,7 +848,6 @@ impl DeskApp {
             let _ = wv.focus_parent();
         }
         self.web_mode = 0;
-        self.web_shown = false;
         self.webview_error = None;
         self.last_bounds = None;
         self.hide_sent = None;
@@ -1948,7 +1942,7 @@ impl DeskApp {
 
         // Messages, newest at the bottom.
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
-            egui::ScrollArea::vertical()
+            let chat = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .id_salt(("signal-messages", key))
@@ -2026,6 +2020,7 @@ impl DeskApp {
                         if !time.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
                 });
+            keep_bottom(ui, &chat);
         });
         let hint_text = if ready { "Write a Signal message" } else { "Signal isn't connected" };
         if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
@@ -2091,7 +2086,7 @@ impl DeskApp {
         let previews = self.previews.clone();
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
-            egui::ScrollArea::vertical()
+            let chat = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .id_salt(("google-messages", id))
@@ -2210,6 +2205,7 @@ impl DeskApp {
                         bubble(ui, &m, pal, "Sending…", None, false, false, &previews);
                     }
                 });
+            keep_bottom(ui, &chat);
         });
 
         let hint_text = if !connected {
@@ -3120,46 +3116,23 @@ impl eframe::App for DeskApp {
                 // Take the keyboard away from the page before it leaves.
                 let _ = wv.focus_parent();
             }
-            // Windows repaints the app around a child window that is shown or hidden, which
-            // flickers on every change of chat. So its window stays shown, parked out of sight,
-            // and only the page inside is told whether it is visible.
-            #[cfg(windows)]
-            {
-                use wry::WebViewExtWindows;
-                if mode != self.web_mode || resized {
-                    let place = if mode == 1 { px } else { [-(px[2] + 200), px[1], px[2], px[3]] };
-                    let _ = wv.set_bounds(web_bounds(place));
-                }
-                if mode != self.web_mode {
-                    if !self.web_shown {
-                        let _ = wv.set_visible(true);
-                        self.web_shown = true;
-                    }
-                    let _ = unsafe { wv.controller().SetIsVisible(mode != 0) };
-                    if mode == 2 {
-                        // Showing the off-screen page can reclaim keyboard focus.
-                        let _ = wv.focus_parent();
-                    }
-                    if mode == 1 && self.screenshot.is_none() {
-                        let _ = wv.focus();
-                    }
-                }
+            // A page being hidden stays where it is: moving it first would flash it on screen.
+            if mode != 0 && (mode != self.web_mode || resized) {
+                // Out of sight is off the window's left edge at the same size, so it lays out as normal.
+                let place = if mode == 2 { [-(px[2] + 200), px[1], px[2], px[3]] } else { px };
+                let _ = wv.set_bounds(web_bounds(place));
             }
-            #[cfg(not(windows))]
-            {
-                // A page being hidden stays where it is: moving it first would flash it on screen.
-                if mode != 0 && (mode != self.web_mode || resized) {
-                    // Out of sight is off the window's left edge at the same size, so it lays out as normal.
-                    let place = if mode == 2 { [-(px[2] + 200), px[1], px[2], px[3]] } else { px };
-                    let _ = wv.set_bounds(web_bounds(place));
+            if mode != self.web_mode {
+                #[cfg(target_os = "linux")]
+                wv.set_background(mode == 2);
+                let _ = wv.set_visible(mode != 0);
+                #[cfg(windows)]
+                if mode == 2 {
+                    // Showing the off-screen WebView2 child can reclaim keyboard focus.
+                    let _ = wv.focus_parent();
                 }
-                if mode != self.web_mode {
-                    #[cfg(target_os = "linux")]
-                    wv.set_background(mode == 2);
-                    let _ = wv.set_visible(mode != 0);
-                    if mode == 1 && self.screenshot.is_none() {
-                        let _ = wv.focus();
-                    }
+                if mode == 1 && self.screenshot.is_none() {
+                    let _ = wv.focus();
                 }
             }
         }
@@ -3852,6 +3825,23 @@ fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) 
     let h = inner.response.rect.height();
     ui.data_mut(|d| d.insert_temp(key, (width, h)));
     inner.inner
+}
+
+/// egui moves a list that is held at its bottom only after laying it out, so a frame in which
+/// the content changed height (a picture or preview arriving) is painted at the old place,
+/// showing earlier messages for a moment. Such a frame is laid out again instead.
+fn keep_bottom<R>(ui: &egui::Ui, list: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let id = list.id.with("content-height");
+    let height = list.content_size.y;
+    let before = ui.data_mut(|d| {
+        let before = d.get_temp::<f32>(id);
+        d.insert_temp(id, height);
+        before
+    });
+    let at_bottom = list.state.unclamped_offset().y >= height - list.inner_rect.height() - 1.0;
+    if at_bottom && before.is_some_and(|b| (b - height).abs() > 0.5) {
+        ui.ctx().request_discard("chat changed height");
+    }
 }
 
 /// Where a bubble leaves the picture that was clicked.
@@ -4955,4 +4945,40 @@ pub fn run(args: Args) -> i32 {
         }),
     );
     if result.is_ok() { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::keep_bottom;
+    use eframe::egui;
+
+    /// One frame of a chat held at its bottom: how far the last message ends from the bottom.
+    fn frame(ctx: &egui::Context, older: f32) -> f32 {
+        let mut gap = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut last = 0.0;
+            let list = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.allocate_space(egui::vec2(100.0, older));
+                last = ui.allocate_space(egui::vec2(100.0, 40.0)).1.max.y;
+            });
+            keep_bottom(ui, &list);
+            gap = (last - list.inner_rect.max.y).abs();
+        });
+        output.textures_delta.clear();
+        gap
+    }
+
+    #[test]
+    fn a_picture_arriving_above_does_not_move_the_newest_message() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, 600.0);
+        }
+        assert!(frame(&ctx, 600.0) < 1.0);
+        assert!(frame(&ctx, 850.0) < 1.0, "painted at the old place");
+    }
 }

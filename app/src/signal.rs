@@ -1129,7 +1129,8 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             // Contents are newest first. Reserve the budget for recent photos.
             for a in dm.attachments.iter().filter(|a| is_photo(a)).take(remaining) {
                 let digest = a.digest.as_deref().unwrap_or_default();
-                let photo = previous.iter().find(|p| p.key.as_ref() == digest).cloned().unwrap_or_else(|| {
+                let known = previous.iter().find(|p| p.key.as_ref() == digest).cloned().or_else(|| crate::photo::recent(digest));
+                let photo = known.unwrap_or_else(|| {
                     let photo = crate::photo::Photo::new(digest);
                     pending.push((photo.clone(), a.clone()));
                     photo

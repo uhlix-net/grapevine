@@ -41,7 +41,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   if (window.top !== window) return;
   // The list is hidden from the start (the app says otherwise when the person asks for the
   // full page), so it never shows before the app gets a word in.
-  let last = '', lastChats = '', hideList = true, settled = false;
+  let last = '', lastChats = '', lastAway = '', hideList = true, settled = false;
   // Tells the app the page's own list is dealt with (hidden, or nothing to hide), so it can
   // show the page without the list flashing up first.
   const settle = () => { if (!settled && window.ipc) { settled = true; window.ipc.postMessage('listready|'); } };
@@ -947,9 +947,15 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       if (msg !== last && window.ipc) { last = msg; window.ipc.postMessage(msg); }
       const chats = readChats();
       if (chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }
+      const away = useHere() ? '1' : '0';
+      if (away !== lastAway && window.ipc) { lastAway = away; window.ipc.postMessage('elsewhere|' + away); }
       if (hideList) applyHide();
     } catch (e) {}
   };
+  // Google keeps Messages active on one computer at a time; the others show "Use here".
+  const useHere = () => [...document.querySelectorAll('button, [role="button"]')]
+    .find(b => /^use here$/i.test(clean(b.textContent)) && !b.closest('mws-message-wrapper, mws-messages-list'));
+  window.__smsDeskUseHere = () => { const b = useHere(); if (b) b.click(); };
   let pending = false;
   const soon = () => { if (!pending) { pending = true; setTimeout(() => { pending = false; check(); }, 400); } };
   const start = () => {

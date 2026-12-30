@@ -121,6 +121,8 @@ struct Shared {
     /// The conversations the page lists.
     google_chats: Vec<GoogleChat>,
     edited_chats: std::collections::HashSet<String>,
+    /// Messages is active on another computer (the page offers "Use here").
+    elsewhere: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
     /// The page is listing archived chats, so its list is not the inbox.
@@ -227,6 +229,11 @@ struct DeskApp {
     unread: u32,
     window_title: String,
     was_focused: bool,
+    /// When "Use here" was last pressed.
+    use_here_asked: Option<Instant>,
+    /// A message arrived while the window was away, and whether the taskbar is blinking for it.
+    new_while_away: bool,
+    blinking: bool,
     /// The newest incoming message of each chat already reported as read.
     read_told: std::collections::HashMap<String, u64>,
     signal: SignalHandle,
@@ -431,6 +438,9 @@ impl DeskApp {
             unread: 0,
             window_title: APP_NAME.to_owned(),
             was_focused: false,
+            use_here_asked: None,
+            new_while_away: false,
+            blinking: false,
             read_told: Default::default(),
             signal,
             signal_incoming: 0,
@@ -527,6 +537,9 @@ impl DeskApp {
                         s.url = url.to_owned();
                     }
                 }
+                c_ipc.request_repaint();
+            } else if let Some(flag) = body.strip_prefix("elsewhere|") {
+                s_ipc.lock().unwrap().elsewhere = flag == "1";
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("contacts|") {
                 if let Ok(mut s) = s_ipc.lock() {
@@ -1375,6 +1388,48 @@ impl DeskApp {
         });
     }
 
+    fn messages_elsewhere(&self) -> bool {
+        self.is_on(Source::Messages) && self.shared.lock().unwrap().elsewhere
+    }
+
+    fn use_messages_here(&self) {
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script("window.__smsDeskUseHere&&window.__smsDeskUseHere()");
+        }
+    }
+
+    /// Says why Messages chats aren't updating, with a button to move them to this computer.
+    fn elsewhere_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        if !self.messages_elsewhere() {
+            self.use_here_asked = None;
+            return;
+        }
+        egui::Frame::new()
+            .fill(theme::selected_row(pal))
+            .stroke(egui::Stroke::new(1.0, pal.accent))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Google Messages is active on another computer, so its chats here aren't updating.").size(12.5));
+                if primary_button(ui, pal, true, "Use here").clicked() {
+                    self.use_messages_here();
+                    self.use_here_asked = Some(Instant::now());
+                }
+            });
+        ui.add_space(6.0);
+        // If Google ignores the app's click, show its page so the person can press the button.
+        if let Some(asked) = self.use_here_asked {
+            let wait = Duration::from_secs(4);
+            if asked.elapsed() >= wait {
+                self.use_here_asked = None;
+                self.show_web();
+            } else {
+                ui.ctx().request_repaint_after(wait - asked.elapsed());
+            }
+        }
+    }
+
     fn chat_list(&mut self, ui: &mut egui::Ui) {
         let rows = self.rows();
         let messages_connected = self.messages_connected();
@@ -1401,14 +1456,15 @@ impl DeskApp {
                 });
             });
         });
-        // Across the whole list, past its side margins.
+        // As wide as the search box below it.
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
-        ui.painter().hline(top.expand2(egui::vec2(10.0, 0.0)).x_range(), top.max.y, line);
+        ui.painter().hline(top.x_range(), top.max.y, line);
         ui.add_space(8.0);
         search_field(ui, &mut self.filter);
         ui.add_space(4.0);
         self.chat_filters(ui, pal);
         ui.add_space(6.0);
+        self.elsewhere_banner(ui, pal);
 
         // Asking before a Signal chat is deleted.
         if let Some((key, name)) = self.confirm_delete.clone() {
@@ -2727,6 +2783,10 @@ impl DeskApp {
                 }
             }
         }
+        // Coming to the front brings Messages to this computer.
+        if focused && !self.was_focused && self.messages_elsewhere() {
+            self.use_messages_here();
+        }
         self.was_focused = focused;
         // A Signal chat that's on screen is read: the account's other devices are told.
         if focused && self.screenshot.is_none() {
@@ -2744,26 +2804,39 @@ impl DeskApp {
             }
         }
 
-        // Only services that are on count towards the title and the taskbar flash.
-        let page_title = self.shared.lock().unwrap().page_title.clone();
+    }
+
+    /// Keeps the title's unread count, and blinks the taskbar while something is unread and the
+    /// window isn't in front. Runs while the window is minimized too.
+    fn attention(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (page_title, listed) = {
+            let s = self.shared.lock().unwrap();
+            (s.page_title.clone(), s.google_chats.iter().filter(|c| c.unread).count() as u32)
+        };
+        // Only services that are on count.
         let (sig_unread, incoming): (u32, u64) = if self.is_on(Source::Signal) {
             let s = self.signal.lock();
             (s.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum(), s.incoming)
         } else {
             (0, 0)
         };
-        let google_unread = if self.is_on(Source::Messages) { parse_unread(&page_title) } else { 0 };
+        let google_unread = if self.is_on(Source::Messages) { parse_unread(&page_title).max(listed) } else { 0 };
         let unread = google_unread + sig_unread;
-        // A restarted Signal counts from zero again.
-        if incoming < self.signal_incoming {
-            self.signal_incoming = incoming;
+        let front = in_front(ctx, frame);
+        // A restarted Signal counts from zero again. A message in the open chat isn't counted
+        // unread, but still blinks if the window is away.
+        if front {
+            self.new_while_away = false;
+        } else if incoming > self.signal_incoming {
+            self.new_while_away = true;
         }
-        let new_signal = incoming > self.signal_incoming;
         self.signal_incoming = incoming;
-        if (google_unread > self.unread || new_signal) && !focused && self.screenshot.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-        }
         self.unread = google_unread;
+        let blink = !front && (unread > 0 || self.new_while_away) && self.screenshot.is_none();
+        if blink != self.blinking {
+            self.blinking = blink;
+            set_blink(ctx, frame, blink);
+        }
         let title = if unread > 0 { format!("({unread}) {APP_NAME}") } else { APP_NAME.to_owned() };
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -2822,6 +2895,10 @@ impl DeskApp {
 }
 
 impl eframe::App for DeskApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.attention(ctx, frame);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "linux")]
@@ -3154,6 +3231,51 @@ impl eframe::App for DeskApp {
         self.update_title(&ctx);
         self.handle_screenshot(&ctx, frame);
     }
+}
+
+/// Whether this window is the one being used.
+#[cfg(windows)]
+fn in_front(_ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+    let Some(hwnd) = window_of(frame) else { return true };
+    let front = unsafe { GetForegroundWindow() };
+    !front.is_null() && unsafe { GetAncestor(front, GA_ROOT) } == hwnd
+}
+
+#[cfg(not(windows))]
+fn in_front(ctx: &egui::Context, _frame: &eframe::Frame) -> bool {
+    ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+}
+
+#[cfg(windows)]
+fn window_of(frame: &eframe::Frame) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// The taskbar button blinks until told to stop, or until the window comes to the front.
+#[cfg(windows)]
+fn set_blink(_ctx: &egui::Context, frame: &eframe::Frame, on: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    let Some(hwnd) = window_of(frame) else { return };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: if on { FLASHW_TRAY | FLASHW_TIMERNOFG } else { FLASHW_STOP },
+        uCount: if on { u32::MAX } else { 0 },
+        dwTimeout: 0,
+    };
+    unsafe { FlashWindowEx(&info) };
+}
+
+/// The Dock icon bounces (macOS) or the taskbar entry is marked urgent (Linux).
+#[cfg(not(windows))]
+fn set_blink(ctx: &egui::Context, _frame: &eframe::Frame, on: bool) {
+    let kind = if on { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Reset };
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
 }
 
 fn row_menu_id(row: &Row) -> egui::Id {

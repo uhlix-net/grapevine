@@ -45,6 +45,27 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1-39
+- 0.5.1 release: in-app updates, message status marks, Display settings, unread sync and archived chats.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc14-38
+- Clicking an archived Google chat asks to unarchive it, then opens it.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc13-37
+- Opens an archived Google chat with a real click when a scripted one does nothing.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc12-36
+- Waits for Google's archived chats to arrive from the phone.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc11-35
+- Reads Google's archived chats from the box it shows them in; open and unarchive from the list.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc10-34
+- Says why Google's archived chats could not be read.
+
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc9-33
+- Archived chats are off the chat list unless turned on in Settings > Display, and Google's are listed in the app.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc8-32
 - A chat no longer jumps to earlier messages while its pictures and previews load.
 

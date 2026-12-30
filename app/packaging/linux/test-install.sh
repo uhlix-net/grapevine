@@ -32,7 +32,7 @@ podman run --rm -e VARIANT="$VARIANT" -e EXTRA="$EXTRA" -e RPM="$RPM" -v "$APP":
   # Containers cannot run WebKit'"'"'s process sandbox; this switch is for this test only.
   export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
   export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1
-  for view in signal google apps display scaled solarized bigdisplay elsewhere about welcome; do
+  for view in signal google apps display scaled solarized bigdisplay elsewhere archived about welcome; do
     case "$view" in
       signal) args=(--sample-chats --theme light) ;;
       google) args=(--sample-chats --sample-google --theme dark) ;;
@@ -42,6 +42,7 @@ podman run --rm -e VARIANT="$VARIANT" -e EXTRA="$EXTRA" -e RPM="$RPM" -v "$APP":
       solarized) args=(--sample-chats --theme "solarized light") ;;
       bigdisplay) args=(--sample-chats --show-display --ui-scale 150) ;;
       elsewhere) args=(--sample-chats --theme light --sample-elsewhere) ;;
+      archived) args=(--sample-chats --theme light --show-archived) ;;
       about) args=(--sample-chats --show-about --theme dark) ;;
       welcome) args=() ;;
     esac

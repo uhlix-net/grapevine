@@ -199,19 +199,123 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     walk(document.body, 0);
     if (window.ipc) window.ipc.postMessage('dump|' + location.pathname.replace(/\/[A-Za-z0-9_-]{6,}$/, '/ID') + '\n' + out.join('\n'));
   };
-  // Opens the list of archived chats from the page's main menu.
-  window.__smsDeskArchived = async () => {
+  // Google lists archived chats in a box over the inbox. Its rows have a name, snippet and
+  // time but no link or id, so a chat is opened or unarchived by finding its row again.
+  // Why a reading failed, and how the page was built then: tag and attribute names and menu
+  // words only, no names, numbers or messages.
+  const archiveLayout = (why, menuWords) => {
+    const out = ['why: ' + why, 'path: ' + location.pathname.replace(/\/(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{6,}/g, '/ID'),
+      'menu: ' + menuWords, 'list items: ' + document.querySelectorAll('mws-conversation-list-item').length,
+      'chat links: ' + convAnchors().length];
+    let rows = 0;
+    const walk = (e, depth) => {
+      if (out.length > 1500 || depth > 30 || /^(SCRIPT|STYLE|SVG|PATH|MWS-MESSAGES-LIST)$/i.test(e.tagName)) return;
+      const tag = e.tagName.toLowerCase();
+      if (tag === 'mws-conversation-list-item' && ++rows > 2) return;
+      out.push(' '.repeat(depth) + tag + ' [' + e.getAttributeNames().join(' ') + ']');
+      for (const c of e.children) walk(c, depth + 1);
+    };
+    walk(document.body, 0);
+    if (window.ipc) window.ipc.postMessage('archivelayout|' + out.join('\n'));
+  };
+  const archivedRows = () => [...document.querySelectorAll('[data-e2e-archived-conversation]')];
+  const archivedBox = () => document.querySelector('[data-e2e-archived-conversations]');
+  const rowPart = (row, sel) => clean(row.querySelector(sel)?.textContent);
+  const rowName = row => rowPart(row, '[data-e2e-archived-conversation-name]');
+  const rowTime = row => rowPart(row, 'mws-relative-timestamp');
+  const closeArchived = () => {
+    if (!archivedBox()) return;
+    document.querySelector('.cdk-overlay-container, body')
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    const backdrop = document.querySelector('.cdk-overlay-backdrop');
+    if (archivedBox() && backdrop) backdrop.click();
+  };
+  // Opens the box and waits for its rows to settle. Returns why it couldn't, or ''.
+  const openArchived = async words => {
     const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
       .find(e => /^archived( conversations| messages)?$/i.test(itemText(e)));
-    let hit = find();
-    if (!hit) {
-      const menu = document.querySelector('[data-e2e-main-nav-menu], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
-      if (menu) menu.click();
-      for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
+    if (!archivedBox()) {
+      let hit = find();
+      if (!hit) {
+        const menu = document.querySelector('[data-e2e-main-nav-menu], [data-e2e-branded-header-menu-button], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
+        if (menu) menu.click();
+        for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
+        words.push(menuItems().map(itemText).join(' / ').slice(0, 300));
+        if (!hit) return menu ? 'no Archived entry in the menu' : 'main menu not found';
+      }
+      hit.click();
     }
-    if (hit) hit.click();
-    if (window.ipc) window.ipc.postMessage('archived|' + (hit ? 'ok' : 'fail'));
+    // The rows come from the phone and can take several seconds. Go by the clock: a page out
+    // of sight may have its timers slowed.
+    let last = -1, stable = 0;
+    const started = Date.now();
+    while (Date.now() - started < 18000) {
+      await sleep(150);
+      if (!archivedBox()) continue;
+      const n = archivedRows().length;
+      stable = n === last ? stable + 1 : 0;
+      last = n;
+      if (n && stable >= 3) return '';
+      // Empty only when it stays empty a long while.
+      if (!n && Date.now() - started > 12000) return '';
+    }
+    return archivedBox() ? 'the list kept changing' : "Google's archived list didn't open";
   };
+  let archiveBusy = false;
+  const withArchived = async (kind, run) => {
+    if (archiveBusy) return;
+    archiveBusy = true;
+    const words = [];
+    const post = (state, rest) => { if (window.ipc) window.ipc.postMessage(kind + '|' + state + '|' + rest); };
+    const fail = why => { archiveLayout(why, words.join(' / ')); post('fail', why); };
+    try {
+      const why = await openArchived(words);
+      if (why) fail(why); else await run(post, fail);
+    } catch (e) { fail(String((e && e.message) || e)); }
+    closeArchived();
+    archiveBusy = false;
+  };
+  window.__smsDeskArchived = () => withArchived('archivelist', async post => {
+    // Kept for an empty answer too, in case the rows are there in some other form.
+    if (!archivedRows().length) archiveLayout('empty', '');
+    post('ok', archivedRows().map((row, i) => ['archived~' + i, rowName(row),
+      rowPart(row, 'mws-conversation-snippet'), rowTime(row), '0'].join('\x1f')).join('\x1e'));
+  });
+  const matching = (name, time) => archivedRows().filter(row => rowName(row) === name && rowTime(row) === time);
+  // Once unarchived, the chat is back in the inbox under an id: post it, so the app can open it.
+  const inboxIds = () => new Set(convAnchors().map(a => a.getAttribute('href').match(/\/conversations\/([A-Za-z0-9_-]+)/)[1]));
+  window.__smsDeskUnarchive = (name, time) => withArchived('archiveopen', async (post, fail) => {
+    const count = matching(name, time).length;
+    const button = count && matching(name, time)[0].querySelector('[data-e2e-unarchive-button]');
+    if (!button) return fail('its Unarchive button was not found');
+    const gone = async () => {
+      for (let i = 0; i < 25; i++) {
+        await sleep(100);
+        if (matching(name, time).length < count) return true;
+      }
+      return false;
+    };
+    const before = inboxIds();
+    button.click();
+    if (!await gone()) {
+      // One real click, where the app can give one.
+      button.scrollIntoView({ block: 'nearest' });
+      const r = button.getBoundingClientRect();
+      window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      if (!await gone()) return fail('Google did not unarchive it');
+    }
+    closeArchived();
+    let id = '';
+    for (let i = 0; i < 60 && !id; i++) {
+      await sleep(150);
+      const found = readChats().split('\x1e').map(rec => rec.split('\x1f'))
+        .find(f => f[1] === name && !before.has(f[0]));
+      if (found) id = found[0];
+      // An older chat is further down than the page has loaded.
+      else if (i % 8 === 7) { const a = convAnchors(); if (a.length) a[a.length - 1].scrollIntoView({ block: 'end' }); }
+    }
+    post('unarchived', id);
+  });
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
     try {
@@ -1012,6 +1116,8 @@ pub struct Args {
     pub sample_google: bool,
     /// `--sample-elsewhere` (with `--sample-chats`): Messages is active on another computer.
     pub sample_elsewhere: bool,
+    /// `--show-archived` (with `--sample-chats`): the archived section, turned on and open.
+    pub show_archived: bool,
     /// `--show-photo` (with `--sample-chats`): open the sample picture large.
     pub show_photo: bool,
     /// `--show-new-chat` / `--show-contacts` (with `--sample-chats`): the New chat picker.
@@ -1157,6 +1263,7 @@ fn main() {
         ui_scale: arg_after(&args, "--ui-scale").and_then(|s| s.parse().ok()),
         sample_google: args.iter().any(|a| a == "--sample-google"),
         sample_elsewhere: args.iter().any(|a| a == "--sample-elsewhere"),
+        show_archived: args.iter().any(|a| a == "--show-archived"),
         show_photo: args.iter().any(|a| a == "--show-photo"),
         show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
         show_contacts: args.iter().any(|a| a == "--show-contacts"),

@@ -386,6 +386,22 @@ pub fn compact() -> bool {
     crate::app_folder().join("compact.txt").is_file()
 }
 
+/// Whether the chat list offers archived chats (off unless turned on).
+pub fn load_show_archived() -> bool {
+    crate::app_folder().join("archived.txt").exists()
+}
+
+pub fn save_show_archived(enabled: bool) {
+    let dir = crate::app_folder();
+    let path = dir.join("archived.txt");
+    if enabled {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path, "show");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn save_compact(enabled: bool) {
     let dir = crate::app_folder();
     let path = dir.join("compact.txt");

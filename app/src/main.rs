@@ -199,9 +199,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     walk(document.body, 0);
     if (window.ipc) window.ipc.postMessage('dump|' + location.pathname.replace(/\/[A-Za-z0-9_-]{6,}$/, '/ID') + '\n' + out.join('\n'));
   };
-  // Reads Google's Archived list and posts it as 'archivelist|ok|<records>' (or 'fail'). The
-  // page is left there for the app to send back, so until then its list isn't the inbox.
-  let readingArchive = false;
+  // Google lists archived chats in a box over the inbox. Its rows have a name, snippet and
+  // time but no link or id, so a chat is opened or unarchived by finding its row again.
   // Why a reading failed, and how the page was built then: tag and attribute names and menu
   // words only, no names, numbers or messages.
   const archiveLayout = (why, menuWords) => {
@@ -219,40 +218,86 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     walk(document.body, 0);
     if (window.ipc) window.ipc.postMessage('archivelayout|' + out.join('\n'));
   };
-  window.__smsDeskArchived = async () => {
-    const post = (state, rows) => { if (window.ipc) window.ipc.postMessage('archivelist|' + state + '|' + rows); };
-    const ids = () => convAnchors().map(a => a.getAttribute('href'));
+  const archivedRows = () => [...document.querySelectorAll('[data-e2e-archived-conversation]')];
+  const archivedBox = () => document.querySelector('[data-e2e-archived-conversations]');
+  const rowPart = (row, sel) => clean(row.querySelector(sel)?.textContent);
+  const rowName = row => rowPart(row, '[data-e2e-archived-conversation-name]');
+  const rowTime = row => rowPart(row, 'mws-relative-timestamp');
+  const closeArchived = () => {
+    if (!archivedBox()) return;
+    document.querySelector('.cdk-overlay-container, body')
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    const backdrop = document.querySelector('.cdk-overlay-backdrop');
+    if (archivedBox() && backdrop) backdrop.click();
+  };
+  // Opens the box and waits for its rows to settle. Returns why it couldn't, or ''.
+  const openArchived = async words => {
     const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
       .find(e => /^archived( conversations| messages)?$/i.test(itemText(e)));
-    let hit = find(), words = '';
-    const fail = why => { archiveLayout(why, words); post('fail', why); };
-    if (!hit) {
-      const menu = document.querySelector('[data-e2e-main-nav-menu], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
-      if (menu) menu.click();
-      for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
-      words = menuItems().map(itemText).join(' / ').slice(0, 300);
-      if (!hit) return fail(menu ? 'no Archived entry in the menu' : 'main menu not found');
+    if (!archivedBox()) {
+      let hit = find();
+      if (!hit) {
+        const menu = document.querySelector('[data-e2e-main-nav-menu], [data-e2e-branded-header-menu-button], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
+        if (menu) menu.click();
+        for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
+        words.push(menuItems().map(itemText).join(' / ').slice(0, 300));
+        if (!hit) return menu ? 'no Archived entry in the menu' : 'main menu not found';
+      }
+      hit.click();
     }
-    const inbox = new Set(ids());
-    readingArchive = true;
-    hit.click();
-    let last = null, stable = 0, kept = false;
+    let last = -1, stable = 0;
     for (let i = 0; i < 60; i++) {
       await sleep(150);
-      const now = ids();
-      // Still (partly) the inbox: the click did nothing yet.
-      kept = now.some(h => inbox.has(h));
-      if (kept) { stable = 0; continue; }
-      const items = document.querySelectorAll('mws-conversation-list-item').length;
-      const mark = items + ':' + now.join(',');
-      stable = mark === last ? stable + 1 : 0;
-      last = mark;
-      if (now.length && stable >= 3) return post('ok', readChats());
-      // Empty only when it stays empty; chats without a readable link are a failure.
-      if (!now.length && stable >= 10) return items ? fail('its chats have no links') : post('ok', '');
+      if (!archivedBox()) continue;
+      const n = archivedRows().length;
+      stable = n === last ? stable + 1 : 0;
+      last = n;
+      // Empty only when it stays empty.
+      if (n ? stable >= 3 : stable >= 10) return '';
     }
-    fail(kept ? 'the inbox stayed listed' : 'the list kept changing');
+    return archivedBox() ? 'the list kept changing' : "Google's archived list didn't open";
   };
+  let archiveBusy = false;
+  const withArchived = async (kind, run) => {
+    if (archiveBusy) return;
+    archiveBusy = true;
+    const words = [];
+    const post = (state, rest) => { if (window.ipc) window.ipc.postMessage(kind + '|' + state + '|' + rest); };
+    const fail = why => { archiveLayout(why, words.join(' / ')); post('fail', why); };
+    try {
+      const why = await openArchived(words);
+      if (why) fail(why); else await run(post, fail);
+    } catch (e) { fail(String((e && e.message) || e)); }
+    closeArchived();
+    archiveBusy = false;
+  };
+  window.__smsDeskArchived = () => withArchived('archivelist', async post => {
+    post('ok', archivedRows().map((row, i) => ['archived~' + i, rowName(row),
+      rowPart(row, 'mws-conversation-snippet'), rowTime(row), '0'].join('\x1f')).join('\x1e'));
+  });
+  const matching = (name, time) => archivedRows().filter(row => rowName(row) === name && rowTime(row) === time);
+  window.__smsDeskOpenArchived = (name, time) => withArchived('archiveopen', async (post, fail) => {
+    const row = matching(name, time)[0];
+    if (!row) return fail('that chat is no longer listed');
+    const before = convId();
+    (row.querySelector('[data-e2e-archived-conversation-name]') || row).click();
+    for (let i = 0; i < 40; i++) {
+      await sleep(100);
+      if (convId() && convId() !== before) return post('ok', convId());
+    }
+    fail("clicking it didn't open it");
+  });
+  window.__smsDeskUnarchive = (name, time) => withArchived('archiveopen', async (post, fail) => {
+    const count = matching(name, time).length;
+    const button = count && matching(name, time)[0].querySelector('[data-e2e-unarchive-button]');
+    if (!button) return fail('its Unarchive button was not found');
+    button.click();
+    for (let i = 0; i < 40; i++) {
+      await sleep(100);
+      if (matching(name, time).length < count) return post('unarchived', '');
+    }
+    fail('Google did not unarchive it');
+  });
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
     try {
@@ -987,7 +1032,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const msg = 'status|' + (listShown ? '2' : onList ? '1' : '0') + '|' + location.href;
       if (msg !== last && window.ipc) { last = msg; window.ipc.postMessage(msg); }
       const chats = readChats();
-      if (!readingArchive && chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }
+      if (chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }
       const away = useHere() ? '1' : '0';
       if (away !== lastAway && window.ipc) { lastAway = away; window.ipc.postMessage('elsewhere|' + away); }
       if (hideList) applyHide();

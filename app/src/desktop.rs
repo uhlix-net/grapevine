@@ -131,6 +131,8 @@ struct Shared {
     google_archived: Option<Vec<GoogleChat>>,
     /// Why the last reading failed.
     archive_why: String,
+    /// How opening or unarchiving an archived chat went: (state, chat id or reason).
+    archive_opened: Option<(String, String)>,
     /// Contacts listed on Google's new-chat screen.
     contacts: Vec<newchat::Contact>,
     /// A chat started there: its ID, or empty when it couldn't be.
@@ -166,6 +168,8 @@ const LIST_READY_WAIT: Duration = Duration::from_secs(4);
 enum RowAction {
     /// Run this entry of the conversation's own menu on the Google Messages page.
     Google(&'static str),
+    /// Press Unarchive on the chat's row in Google's archived list.
+    GoogleUnarchive,
     /// Show the chat in Google Messages' own page.
     GooglePage,
     SignalDelete,
@@ -267,6 +271,8 @@ struct DeskApp {
     archive_wanted: bool,
     archive_reading: Option<Instant>,
     archive_failed: bool,
+    /// The archived chat being opened or unarchived.
+    archive_chosen: Option<Row>,
     drawn: Option<(View, bool)>,
     google_action: Option<PageAction>,
     picker: Option<Picker>,
@@ -482,6 +488,7 @@ impl DeskApp {
             archive_wanted: false,
             archive_reading: None,
             archive_failed: false,
+            archive_chosen: None,
             drawn: None,
             google_action: None,
             picker,
@@ -581,6 +588,12 @@ impl DeskApp {
                     s.new_chat = Some(rest.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("archiveopen|") {
+                let (state, detail) = rest.split_once('|').unwrap_or((rest, ""));
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.archive_opened = Some((state.to_owned(), detail.chars().take(120).collect()));
+                }
+                c_ipc.request_repaint();
             } else if let Some(layout) = body.strip_prefix("archivelayout|") {
                 let _ = std::fs::write(crate::app_folder().join("archive-layout.txt"), layout);
             } else if let Some(layout) = body.strip_prefix("dump|") {
@@ -648,7 +661,9 @@ impl DeskApp {
                 if let Ok(mut s) = s_ipc.lock() {
                     s.archive_why = if state == "ok" { String::new() } else { rows.chars().take(80).collect() };
                     if state == "ok" {
-                        s.google_archived = Some(combined::parse_google_report(rows));
+                        let mut read = combined::parse_google_report(rows);
+                        combined::keep_archived_ids(&mut read, s.google_archived.as_deref().unwrap_or_default());
+                        s.google_archived = Some(read);
                     }
                     s.archive_result = Some(state == "ok");
                 }
@@ -997,6 +1012,10 @@ impl DeskApp {
     }
 
     fn open_row(&mut self, row: &Row) {
+        if row.source == Source::Messages && row.key.starts_with(combined::ARCHIVED) {
+            self.ask_archived(row, "__smsDeskOpenArchived");
+            return;
+        }
         if self.reply_to.as_ref().is_some_and(|r| {
             r.view
                 != match row.source {
@@ -1021,8 +1040,7 @@ impl DeskApp {
                 self.focus_compose = true;
                 self.signal.send(Command::Open(None));
                 if combined::safe_id(&row.key) {
-                    if self.interrupt_archive_read(&format!("/{}", row.key)) {
-                    } else if let Some(wv) = &self.webview {
+                    if let Some(wv) = &self.webview {
                         // Open it on the page (out of sight), which then reports its messages:
                         // click the conversation there (instant), or go to its address.
                         let id = &row.key;
@@ -1030,7 +1048,7 @@ impl DeskApp {
                             "(()=>{{const want='{id}';\
                              const a=[...document.querySelectorAll('a[href*=\"/conversations/\"]')].find(e=>{{\
                              const m=(e.getAttribute('href')||'').match(/\\/conversations\\/([A-Za-z0-9_-]+)/);return m&&m[1]===want;}});\
-                             if(a)a.click();else location.href='https://messages.google.com/web/conversations/'+want;setTimeout(()=>window.__smsDeskRefresh?.(want),120);}})()"
+                             if(a)a.click();else if(!location.pathname.endsWith('/'+want))location.href='https://messages.google.com/web/conversations/'+want;setTimeout(()=>window.__smsDeskRefresh?.(want),120);}})()"
                         );
                         let _ = wv.evaluate_script(&js);
                         // Typing goes to the app's own message box, not the page.
@@ -1176,6 +1194,7 @@ impl DeskApp {
                 self.open_row(row);
                 self.show_web();
             }
+            RowAction::GoogleUnarchive => self.ask_archived(row, "__smsDeskUnarchive"),
             RowAction::Google(act) => {
                 if act == "read" {
                     let mut s = self.shared.lock().unwrap();
@@ -1258,22 +1277,65 @@ impl DeskApp {
         }
     }
 
-    /// Reads Google's archived chats when wanted: the page, out of sight, opens its own list,
-    /// reports it, and is sent back to where it was.
+    /// Has the page open its archived list and act on one chat there.
+    fn ask_archived(&mut self, row: &Row, script: &str) {
+        if self.archive_reading.is_some() {
+            self.notice("Still reading Google's archived chats. Try again in a moment.");
+            return;
+        }
+        let Some(wv) = &self.webview else { return };
+        let _ = wv.evaluate_script(&format!(
+            "window.{script}&&window.{script}({},{})",
+            js_string(&row.name), js_string(&row.time_label)
+        ));
+        self.archive_chosen = Some(row.clone());
+        self.archive_reading = Some(Instant::now());
+        self.notice("Finding it in Google's archived chats…");
+    }
+
+    fn archived_chosen(&mut self, state: &str, detail: &str) {
+        self.archive_reading = None;
+        let Some(mut row) = self.archive_chosen.take() else { return };
+        let is_row = |c: &GoogleChat| c.name == row.name && c.time == row.time_label;
+        match state {
+            "ok" if combined::safe_id(detail) => {
+                if let Some(chat) = self.shared.lock().unwrap().google_archived.iter_mut().flatten().find(|c| is_row(c)) {
+                    chat.id = detail.to_owned();
+                }
+                self.list_notice = None;
+                row.key = detail.to_owned();
+                self.open_row(&row);
+            }
+            "unarchived" => {
+                if let Some(chats) = &mut self.shared.lock().unwrap().google_archived {
+                    chats.retain(|c| !is_row(c));
+                }
+                self.notice("Moved back to the chat list.");
+            }
+            _ => self.notice(format!("Google's archived chats: {detail}.")),
+        }
+    }
+
+    /// Reads Google's archived chats when wanted (the page, out of sight, opens its own list
+    /// and reports it), and takes the answers about one of them.
     fn sync_archive(&mut self, ctx: &egui::Context) {
-        let result = self.shared.lock().unwrap().archive_result.take();
+        let (result, opened) = {
+            let mut s = self.shared.lock().unwrap();
+            (s.archive_result.take(), s.archive_opened.take())
+        };
         if let Some(started) = self.archive_reading {
-            if result.is_some() || started.elapsed() > Duration::from_secs(20) {
+            if let Some((state, detail)) = opened {
+                self.archived_chosen(&state, &detail);
+            } else if result.is_some() || started.elapsed() > Duration::from_secs(20) {
                 self.archive_reading = None;
+                if self.archive_chosen.is_some() {
+                    self.archived_chosen("fail", "no answer from the page");
+                    return;
+                }
                 self.archive_failed = result != Some(true);
                 if result.is_none() {
                     self.shared.lock().unwrap().archive_why = "no answer from the page".into();
                 }
-                let path = match &self.view {
-                    View::GoogleChat(id) if combined::safe_id(id) => format!("/{id}"),
-                    _ => String::new(),
-                };
-                self.send_page_back(&path);
             } else {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
@@ -1291,26 +1353,6 @@ impl DeskApp {
                 ctx.request_repaint();
             }
         }
-    }
-
-    /// Returns the page to the inbox, or to the conversation at `path` under it.
-    fn send_page_back(&mut self, path: &str) {
-        if let Some(wv) = &self.webview {
-            let _ = wv.evaluate_script(&format!(
-                "location.href='https://messages.google.com/web/conversations{path}'"
-            ));
-        }
-        self.google_opened = Some(Instant::now());
-    }
-
-    /// Opening a chat while the archive is being read: go there now, and read again after.
-    fn interrupt_archive_read(&mut self, path: &str) -> bool {
-        if self.archive_reading.take().is_none() {
-            return false;
-        }
-        self.archive_wanted = true;
-        self.send_page_back(path);
-        true
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -3394,7 +3436,12 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
     };
     match row.source {
         // The page's menu actions only reach chats in its inbox.
-        Source::Messages if row.archived => item(ui, "Open in Google's page", RowAction::GooglePage),
+        Source::Messages if row.archived => {
+            item(ui, "Unarchive", RowAction::GoogleUnarchive);
+            if !row.key.starts_with(combined::ARCHIVED) {
+                item(ui, "Open in Google's page", RowAction::GooglePage);
+            }
+        }
         Source::Messages => {
             item(ui, "Archive", RowAction::Google("archive"));
             item(ui, "Block & report", RowAction::Google("block"));

@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc10-34
+- Says why Google's archived chats could not be read.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc9-33
 - Archived chats are off the chat list unless turned on in Settings > Display, and Google's are listed in the app.
 

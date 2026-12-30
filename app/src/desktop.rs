@@ -129,6 +129,8 @@ struct Shared {
     action_result: Option<(String, String, String)>,
     /// Google's archived chats, as last read from the page.
     google_archived: Option<Vec<GoogleChat>>,
+    /// Why the last reading failed.
+    archive_why: String,
     /// Contacts listed on Google's new-chat screen.
     contacts: Vec<newchat::Contact>,
     /// A chat started there: its ID, or empty when it couldn't be.
@@ -579,6 +581,8 @@ impl DeskApp {
                     s.new_chat = Some(rest.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(layout) = body.strip_prefix("archivelayout|") {
+                let _ = std::fs::write(crate::app_folder().join("archive-layout.txt"), layout);
             } else if let Some(layout) = body.strip_prefix("dump|") {
                 // Tag, class and attribute names only: no names, numbers or messages.
                 let _ = std::fs::write(crate::app_folder().join("newchat-layout.txt"), layout);
@@ -642,6 +646,7 @@ impl DeskApp {
             } else if let Some(rest) = body.strip_prefix("archivelist|") {
                 let (state, rows) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
+                    s.archive_why = if state == "ok" { String::new() } else { rows.chars().take(80).collect() };
                     if state == "ok" {
                         s.google_archived = Some(combined::parse_google_report(rows));
                     }
@@ -1261,6 +1266,9 @@ impl DeskApp {
             if result.is_some() || started.elapsed() > Duration::from_secs(20) {
                 self.archive_reading = None;
                 self.archive_failed = result != Some(true);
+                if result.is_none() {
+                    self.shared.lock().unwrap().archive_why = "no answer from the page".into();
+                }
                 let path = match &self.view {
                     View::GoogleChat(id) if combined::safe_id(id) => format!("/{id}"),
                     _ => String::new(),
@@ -1643,7 +1651,9 @@ impl DeskApp {
                     if google_archive && archive_busy {
                         hint(ui, "Reading Google's archived chats…");
                     } else if google_archive && archive_failed {
-                        read_archive = hint_button(ui, "Google's archived chats couldn't be read.", "Retry");
+                        let why = self.shared.lock().unwrap().archive_why.clone();
+                        let text = format!("Google's archived chats couldn't be read ({why}).");
+                        read_archive = hint_button(ui, &text, "Retry");
                     } else if google_archive && !archive_loaded {
                         read_archive = hint_button(ui, "Google's archived chats haven't been read yet.", "Read now");
                     } else if archived_count == 0 {

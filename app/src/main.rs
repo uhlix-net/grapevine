@@ -202,36 +202,56 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
   // Reads Google's Archived list and posts it as 'archivelist|ok|<records>' (or 'fail'). The
   // page is left there for the app to send back, so until then its list isn't the inbox.
   let readingArchive = false;
+  // Why a reading failed, and how the page was built then: tag and attribute names and menu
+  // words only, no names, numbers or messages.
+  const archiveLayout = (why, menuWords) => {
+    const out = ['why: ' + why, 'path: ' + location.pathname.replace(/\/(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{6,}/g, '/ID'),
+      'menu: ' + menuWords, 'list items: ' + document.querySelectorAll('mws-conversation-list-item').length,
+      'chat links: ' + convAnchors().length];
+    let rows = 0;
+    const walk = (e, depth) => {
+      if (out.length > 1500 || depth > 30 || /^(SCRIPT|STYLE|SVG|PATH|MWS-MESSAGES-LIST)$/i.test(e.tagName)) return;
+      const tag = e.tagName.toLowerCase();
+      if (tag === 'mws-conversation-list-item' && ++rows > 2) return;
+      out.push(' '.repeat(depth) + tag + ' [' + e.getAttributeNames().join(' ') + ']');
+      for (const c of e.children) walk(c, depth + 1);
+    };
+    walk(document.body, 0);
+    if (window.ipc) window.ipc.postMessage('archivelayout|' + out.join('\n'));
+  };
   window.__smsDeskArchived = async () => {
     const post = (state, rows) => { if (window.ipc) window.ipc.postMessage('archivelist|' + state + '|' + rows); };
     const ids = () => convAnchors().map(a => a.getAttribute('href'));
     const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
       .find(e => /^archived( conversations| messages)?$/i.test(itemText(e)));
-    let hit = find();
+    let hit = find(), words = '';
+    const fail = why => { archiveLayout(why, words); post('fail', why); };
     if (!hit) {
       const menu = document.querySelector('[data-e2e-main-nav-menu], button[aria-label*="main menu" i], mw-main-nav button, mws-header button[aria-label*="menu" i]');
       if (menu) menu.click();
       for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
+      words = menuItems().map(itemText).join(' / ').slice(0, 300);
+      if (!hit) return fail(menu ? 'no Archived entry in the menu' : 'main menu not found');
     }
-    if (!hit) return post('fail', '');
     const inbox = new Set(ids());
     readingArchive = true;
     hit.click();
-    let last = null, stable = 0;
+    let last = null, stable = 0, kept = false;
     for (let i = 0; i < 60; i++) {
       await sleep(150);
       const now = ids();
       // Still (partly) the inbox: the click did nothing yet.
-      if (now.some(h => inbox.has(h))) { stable = 0; continue; }
+      kept = now.some(h => inbox.has(h));
+      if (kept) { stable = 0; continue; }
       const items = document.querySelectorAll('mws-conversation-list-item').length;
       const mark = items + ':' + now.join(',');
       stable = mark === last ? stable + 1 : 0;
       last = mark;
       if (now.length && stable >= 3) return post('ok', readChats());
       // Empty only when it stays empty; chats without a readable link are a failure.
-      if (!now.length && stable >= 10) return post(items ? 'fail' : 'ok', '');
+      if (!now.length && stable >= 10) return items ? fail('its chats have no links') : post('ok', '');
     }
-    post('fail', '');
+    fail(kept ? 'the inbox stayed listed' : 'the list kept changing');
   };
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);

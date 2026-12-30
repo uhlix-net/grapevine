@@ -94,13 +94,13 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
         };
         const row = (href, name) => `<mws-conversation-list-item><a href="${href}"><h2>${name}</h2></a></mws-conversation-list-item>`;
         const lists = out => out.filter(m => m.startsWith("archivelist|"));
-        assert.deepEqual(lists(await archive(null)), ["archivelist|fail|"]);
-        assert.deepEqual(lists(await archive(false, "")), ["archivelist|fail|"]);
+        assert.deepEqual(lists(await archive(null)), ["archivelist|fail|main menu not found"]);
+        assert.deepEqual(lists(await archive(false, "")), ["archivelist|fail|the inbox stayed listed"]);
         const read = await archive(true, row("/web/conversations/old1", "Old Friend"));
         assert.match(lists(read)[0], /^archivelist\|ok\|old1\x1fOld Friend/);
         assert.ok(!read.some(m => m.startsWith("chats|") && m.includes("old1")), "archived chats reached the inbox list");
         assert.deepEqual(lists(await archive(true, "")), ["archivelist|ok|"]);
-        assert.deepEqual(lists(await archive(true, row("/web/elsewhere", "No link"))), ["archivelist|fail|"]);
+        assert.deepEqual(lists(await archive(true, row("/web/elsewhere", "No link"))), ["archivelist|fail|its chats have no links"]);
         console.log("Google chat actions: ok");
     } finally {
         await browser.close();

@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc14-38
+- Clicking an archived Google chat asks to unarchive it, then opens it.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc13-37
 - Opens an archived Google chat with a real click when a scripted one does nothing.
 

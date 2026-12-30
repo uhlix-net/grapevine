@@ -282,37 +282,39 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       rowPart(row, 'mws-conversation-snippet'), rowTime(row), '0'].join('\x1f')).join('\x1e'));
   });
   const matching = (name, time) => archivedRows().filter(row => rowName(row) === name && rowTime(row) === time);
-  window.__smsDeskOpenArchived = (name, time) => withArchived('archiveopen', async (post, fail) => {
-    const row = matching(name, time)[0];
-    if (!row) return fail('that chat is no longer listed');
-    const before = convId();
-    const target = row.querySelector('[data-e2e-archived-conversation-name]') || row;
-    const opened = async () => {
-      for (let i = 0; i < 25; i++) {
-        await sleep(100);
-        if (convId() && convId() !== before) return true;
-      }
-      return false;
-    };
-    target.click();
-    if (await opened()) return post('ok', convId());
-    // One real click, where the app can give one.
-    target.scrollIntoView({ block: 'nearest' });
-    const r = target.getBoundingClientRect();
-    window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
-    if (await opened()) return post('ok', convId());
-    fail("Google didn't open it, even with a real click");
-  });
+  // Once unarchived, the chat is back in the inbox under an id: post it, so the app can open it.
+  const inboxIds = () => new Set(convAnchors().map(a => a.getAttribute('href').match(/\/conversations\/([A-Za-z0-9_-]+)/)[1]));
   window.__smsDeskUnarchive = (name, time) => withArchived('archiveopen', async (post, fail) => {
     const count = matching(name, time).length;
     const button = count && matching(name, time)[0].querySelector('[data-e2e-unarchive-button]');
     if (!button) return fail('its Unarchive button was not found');
+    const gone = async () => {
+      for (let i = 0; i < 25; i++) {
+        await sleep(100);
+        if (matching(name, time).length < count) return true;
+      }
+      return false;
+    };
+    const before = inboxIds();
     button.click();
-    for (let i = 0; i < 40; i++) {
-      await sleep(100);
-      if (matching(name, time).length < count) return post('unarchived', '');
+    if (!await gone()) {
+      // One real click, where the app can give one.
+      button.scrollIntoView({ block: 'nearest' });
+      const r = button.getBoundingClientRect();
+      window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      if (!await gone()) return fail('Google did not unarchive it');
     }
-    fail('Google did not unarchive it');
+    closeArchived();
+    let id = '';
+    for (let i = 0; i < 60 && !id; i++) {
+      await sleep(150);
+      const found = readChats().split('\x1e').map(rec => rec.split('\x1f'))
+        .find(f => f[1] === name && !before.has(f[0]));
+      if (found) id = found[0];
+      // An older chat is further down than the page has loaded.
+      else if (i % 8 === 7) { const a = convAnchors(); if (a.length) a[a.length - 1].scrollIntoView({ block: 'end' }); }
+    }
+    post('unarchived', id);
   });
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);

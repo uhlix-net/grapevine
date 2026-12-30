@@ -96,9 +96,14 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                             '<button data-e2e-unarchive-button>Unarchive</button></div>');
                     } };
                     const wire = () => box.querySelectorAll("[data-e2e-archived-conversation]").forEach(row => {
-                        // "real": like Google, only a real click counts.
-                        row.querySelector("h2").onclick = e => { if (setup !== "dead" && (setup !== "real" || e.isTrusted)) { history.pushState({}, "", "/web/conversations/xyz"); box.remove(); } };
-                        row.querySelector("button").onclick = () => row.remove();
+                        // "real": only a real click counts. "dead": nothing does.
+                        row.querySelector("button").onclick = e => {
+                            if (setup === "dead" || (setup === "real" && !e.isTrusted)) return;
+                            const name = row.querySelector("h2").textContent;
+                            row.remove();
+                            document.body.insertAdjacentHTML("beforeend",
+                                `<mws-conversation-list-item><a href="/web/conversations/back1"><h2>${name}</h2></a></mws-conversation-list-item>`);
+                        };
                     });
                     // "slow": the rows arrive from the phone some seconds after the box.
                     if (setup === "slow") setTimeout(() => { fill(); wire(); }, 5000);
@@ -119,10 +124,10 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
         assert.deepEqual(await archive("two", list),
             ["archivelist|ok|archived~0\x1fOld Friend\x1fbye\x1fDec 3\x1f0\x1earchived~1\x1fGym\x1fbye\x1fNov 1\x1f0"]);
         assert.match((await archive("slow", list))[0], /^archivelist\|ok\|archived~0\x1fOld Friend/);
-        assert.deepEqual(await archive("two", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|ok|xyz"]);
-        assert.deepEqual(await archive("dead", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|fail|Google didn't open it, even with a real click"]);
-        assert.deepEqual(await archive("real", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|ok|xyz"]);
-        assert.deepEqual(await archive("two", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|unarchived|"]);
+        // Unarchiving puts the chat back in the inbox, whose id for it is reported.
+        assert.deepEqual(await archive("two", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|unarchived|back1"]);
+        assert.deepEqual(await archive("real", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|unarchived|back1"]);
+        assert.deepEqual(await archive("dead", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|fail|Google did not unarchive it"]);
         console.log("Google chat actions: ok");
     } finally {
         await browser.close();

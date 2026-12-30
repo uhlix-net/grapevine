@@ -131,7 +131,7 @@ struct Shared {
     google_archived: Option<Vec<GoogleChat>>,
     /// Why the last reading failed.
     archive_why: String,
-    /// How opening or unarchiving an archived chat went: (state, chat id or reason).
+    /// How unarchiving an archived chat went: (state, its inbox id or the reason).
     archive_opened: Option<(String, String)>,
     /// Contacts listed on Google's new-chat screen.
     contacts: Vec<newchat::Contact>,
@@ -271,8 +271,11 @@ struct DeskApp {
     archive_wanted: bool,
     archive_reading: Option<Instant>,
     archive_failed: bool,
-    /// The archived chat being opened or unarchived.
+    /// The archived chat being unarchived, and whether to open it then.
     archive_chosen: Option<Row>,
+    archive_then_open: bool,
+    /// An archived chat that was clicked: asking before it is unarchived to be read.
+    confirm_unarchive: Option<Row>,
     drawn: Option<(View, bool)>,
     google_action: Option<PageAction>,
     picker: Option<Picker>,
@@ -489,6 +492,8 @@ impl DeskApp {
             archive_reading: None,
             archive_failed: false,
             archive_chosen: None,
+            archive_then_open: false,
+            confirm_unarchive: None,
             drawn: None,
             google_action: None,
             picker,
@@ -661,9 +666,7 @@ impl DeskApp {
                 if let Ok(mut s) = s_ipc.lock() {
                     s.archive_why = if state == "ok" { String::new() } else { rows.chars().take(80).collect() };
                     if state == "ok" {
-                        let mut read = combined::parse_google_report(rows);
-                        combined::keep_archived_ids(&mut read, s.google_archived.as_deref().unwrap_or_default());
-                        s.google_archived = Some(read);
+                        s.google_archived = Some(combined::parse_google_report(rows));
                     }
                     s.archive_result = Some(state == "ok");
                 }
@@ -1013,7 +1016,8 @@ impl DeskApp {
 
     fn open_row(&mut self, row: &Row) {
         if row.source == Source::Messages && row.key.starts_with(combined::ARCHIVED) {
-            self.ask_archived(row, "__smsDeskOpenArchived");
+            // Google's web app doesn't show a chat while it is archived.
+            self.confirm_unarchive = Some(row.clone());
             return;
         }
         if self.reply_to.as_ref().is_some_and(|r| {
@@ -1194,7 +1198,7 @@ impl DeskApp {
                 self.open_row(row);
                 self.show_web();
             }
-            RowAction::GoogleUnarchive => self.ask_archived(row, "__smsDeskUnarchive"),
+            RowAction::GoogleUnarchive => self.unarchive(row, false),
             RowAction::Google(act) => {
                 if act == "read" {
                     let mut s = self.shared.lock().unwrap();
@@ -1277,42 +1281,40 @@ impl DeskApp {
         }
     }
 
-    /// Has the page open its archived list and act on one chat there.
-    fn ask_archived(&mut self, row: &Row, script: &str) {
+    /// Has the page open its archived list and unarchive one chat there.
+    fn unarchive(&mut self, row: &Row, then_open: bool) {
         if self.archive_reading.is_some() {
             self.notice("Still reading Google's archived chats. Try again in a moment.");
             return;
         }
         let Some(wv) = &self.webview else { return };
         let _ = wv.evaluate_script(&format!(
-            "window.{script}&&window.{script}({},{})",
+            "window.__smsDeskUnarchive&&window.__smsDeskUnarchive({},{})",
             js_string(&row.name), js_string(&row.time_label)
         ));
         self.archive_chosen = Some(row.clone());
+        self.archive_then_open = then_open;
         self.archive_reading = Some(Instant::now());
-        self.notice("Finding it in Google's archived chats…");
+        self.notice("Unarchiving…");
     }
 
     fn archived_chosen(&mut self, state: &str, detail: &str) {
         self.archive_reading = None;
         let Some(mut row) = self.archive_chosen.take() else { return };
-        let is_row = |c: &GoogleChat| c.name == row.name && c.time == row.time_label;
-        match state {
-            "ok" if combined::safe_id(detail) => {
-                if let Some(chat) = self.shared.lock().unwrap().google_archived.iter_mut().flatten().find(|c| is_row(c)) {
-                    chat.id = detail.to_owned();
-                }
-                self.list_notice = None;
-                row.key = detail.to_owned();
-                self.open_row(&row);
-            }
-            "unarchived" => {
-                if let Some(chats) = &mut self.shared.lock().unwrap().google_archived {
-                    chats.retain(|c| !is_row(c));
-                }
-                self.notice("Moved back to the chat list.");
-            }
-            _ => self.notice(format!("Google's archived chats: {detail}.")),
+        if state != "unarchived" {
+            self.notice(format!("Google's archived chats: {detail}."));
+            return;
+        }
+        if let Some(chats) = &mut self.shared.lock().unwrap().google_archived {
+            chats.retain(|c| c.name != row.name || c.time != row.time_label);
+        }
+        if self.archive_then_open && combined::safe_id(detail) {
+            self.list_notice = None;
+            row.key = detail.to_owned();
+            row.archived = false;
+            self.open_row(&row);
+        } else {
+            self.notice("Moved back to the chat list.");
         }
     }
 
@@ -1609,6 +1611,27 @@ impl DeskApp {
                         }
                         if ui.button("Cancel").clicked() {
                             self.confirm_delete = None;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        if let Some(row) = self.confirm_unarchive.clone() {
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(format!("Unarchive the chat with {} to read it?", row.name)).wrap());
+                    ui.label(egui::RichText::new("Google Messages doesn't show archived chats on the web.").small().weak());
+                    ui.horizontal(|ui| {
+                        if ui.button("Unarchive").clicked() {
+                            self.confirm_unarchive = None;
+                            self.unarchive(&row, true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_unarchive = None;
                         }
                     });
                 });
@@ -3436,12 +3459,7 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
     };
     match row.source {
         // The page's menu actions only reach chats in its inbox.
-        Source::Messages if row.archived => {
-            item(ui, "Unarchive", RowAction::GoogleUnarchive);
-            if !row.key.starts_with(combined::ARCHIVED) {
-                item(ui, "Open in Google's page", RowAction::GooglePage);
-            }
-        }
+        Source::Messages if row.archived => item(ui, "Unarchive", RowAction::GoogleUnarchive),
         Source::Messages => {
             item(ui, "Archive", RowAction::Google("archive"));
             item(ui, "Block & report", RowAction::Google("block"));

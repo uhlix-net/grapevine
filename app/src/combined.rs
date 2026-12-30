@@ -249,16 +249,7 @@ pub fn archived_rows(archived: &[GoogleChat], inbox: &[GoogleChat], now: DateTim
     rows
 }
 
-/// A new reading of the archive has no ids; keep those learned by opening chats.
-pub fn keep_archived_ids(read: &mut [GoogleChat], before: &[GoogleChat]) {
-    for chat in read {
-        if let Some(old) = before.iter().find(|o| !o.id.starts_with(ARCHIVED) && o.name == chat.name && o.time == chat.time) {
-            chat.id = old.id.clone();
-        }
-    }
-}
-
-/// Marks an archived chat whose id on the page isn't known yet.
+/// Google's archived list gives its chats no ids; rows are marked with this instead.
 pub const ARCHIVED: &str = "archived~";
 
 /// A short time like Google shows: "10:42 AM" today, "Mon" this week, "Dec 3" earlier,
@@ -469,14 +460,6 @@ mod tests {
         let chat = |id: &str| GoogleChat { id: id.into(), name: id.into(), ..Default::default() };
         let rows = archived_rows(&[chat("old"), chat("back")], &[chat("back")], chrono::Local::now());
         assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.archived)).collect::<Vec<_>>(), [("old", true)]);
-    }
-
-    #[test]
-    fn a_new_archive_reading_keeps_learned_ids() {
-        let chat = |id: &str, name: &str| GoogleChat { id: id.into(), name: name.into(), ..Default::default() };
-        let mut read = [chat("archived~0", "Ann"), chat("archived~1", "Bo")];
-        keep_archived_ids(&mut read, &[chat("abc", "Ann"), chat("archived~1", "Bo")]);
-        assert_eq!(read.map(|c| c.id), ["abc", "archived~1"]);
     }
 
     #[test]

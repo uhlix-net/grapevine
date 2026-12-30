@@ -3082,7 +3082,7 @@ impl eframe::App for DeskApp {
             }
         }
 
-        if self.picker_uses_page() {
+        if self.picker_uses_page() || self.archive_chosen.is_some() {
             let at = self.shared.lock().unwrap().new_chat_click.take();
             if let (Some((x, y)), Some(wv)) = (at, &self.webview) {
                 #[cfg(target_os = "macos")]

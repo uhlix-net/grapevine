@@ -70,11 +70,15 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             "action|done|block|Block & report spam",
         ]);
         // Archived chats, in the box Google puts over the inbox (its own attribute names).
+        await page.exposeFunction("realClick", (x, y) => page.mouse.click(x, y));
         const archive = async (setup, call) => {
             await page.goto("https://messages.google.com/web/conversations");
             await page.evaluate(() => {
                 window.results = [];
-                window.ipc = { postMessage: m => { if (/^archive(list|open)\|/.test(m)) results.push(m); } };
+                window.ipc = { postMessage: m => {
+                    if (/^archive(list|open)\|/.test(m)) results.push(m);
+                    if (m.startsWith("newclick|")) realClick(...m.slice(9).split(",").map(Number));
+                } };
             });
             await page.addScriptTag({ content: script });
             await page.evaluate(setup => {
@@ -92,7 +96,8 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                             '<button data-e2e-unarchive-button>Unarchive</button></div>');
                     } };
                     const wire = () => box.querySelectorAll("[data-e2e-archived-conversation]").forEach(row => {
-                        row.querySelector("h2").onclick = () => { if (setup !== "dead") { history.pushState({}, "", "/web/conversations/xyz"); box.remove(); } };
+                        // "real": like Google, only a real click counts.
+                        row.querySelector("h2").onclick = e => { if (setup !== "dead" && (setup !== "real" || e.isTrusted)) { history.pushState({}, "", "/web/conversations/xyz"); box.remove(); } };
                         row.querySelector("button").onclick = () => row.remove();
                     });
                     // "slow": the rows arrive from the phone some seconds after the box.
@@ -115,7 +120,8 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             ["archivelist|ok|archived~0\x1fOld Friend\x1fbye\x1fDec 3\x1f0\x1earchived~1\x1fGym\x1fbye\x1fNov 1\x1f0"]);
         assert.match((await archive("slow", list))[0], /^archivelist\|ok\|archived~0\x1fOld Friend/);
         assert.deepEqual(await archive("two", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|ok|xyz"]);
-        assert.deepEqual(await archive("dead", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|fail|clicking it didn't open it"]);
+        assert.deepEqual(await archive("dead", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|fail|Google didn't open it, even with a real click"]);
+        assert.deepEqual(await archive("real", () => __smsDeskOpenArchived("Gym", "Nov 1")), ["archiveopen|ok|xyz"]);
         assert.deepEqual(await archive("two", () => __smsDeskUnarchive("Gym", "Nov 1")), ["archiveopen|unarchived|"]);
         console.log("Google chat actions: ok");
     } finally {

@@ -286,12 +286,22 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     const row = matching(name, time)[0];
     if (!row) return fail('that chat is no longer listed');
     const before = convId();
-    (row.querySelector('[data-e2e-archived-conversation-name]') || row).click();
-    for (let i = 0; i < 40; i++) {
-      await sleep(100);
-      if (convId() && convId() !== before) return post('ok', convId());
-    }
-    fail("clicking it didn't open it");
+    const target = row.querySelector('[data-e2e-archived-conversation-name]') || row;
+    const opened = async () => {
+      for (let i = 0; i < 25; i++) {
+        await sleep(100);
+        if (convId() && convId() !== before) return true;
+      }
+      return false;
+    };
+    target.click();
+    if (await opened()) return post('ok', convId());
+    // One real click, where the app can give one.
+    target.scrollIntoView({ block: 'nearest' });
+    const r = target.getBoundingClientRect();
+    window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+    if (await opened()) return post('ok', convId());
+    fail("Google didn't open it, even with a real click");
   });
   window.__smsDeskUnarchive = (name, time) => withArchived('archiveopen', async (post, fail) => {
     const count = matching(name, time).length;

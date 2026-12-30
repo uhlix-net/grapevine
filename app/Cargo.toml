@@ -1,6 +1,6 @@
 [package]
 name = "grapevine"
-version = "0.5.1-rc8"
+version = "0.5.1-rc9"
 edition = "2021"
 build = "src/icon_build.rs"
 description = "Grapevine: a tiny native window for Google Messages for Web and Signal, using the web engine the system already has (WebView2 on Windows, WebKitGTK on Linux)."

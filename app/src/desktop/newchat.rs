@@ -224,7 +224,6 @@ impl DeskApp {
                 ));
             } else {
                 self.picker = None;
-                self.leave_google_archive("");
                 self.web_requested = false;
                 self.view = View::SignalChat(key.clone());
                 self.compose.clear();

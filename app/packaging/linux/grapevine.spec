@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1~rc9-33
+- Archived chats are off the chat list unless turned on in Settings > Display, and Google's are listed in the app.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc8-32
 - A chat no longer jumps to earlier messages while its pictures and previews load.
 

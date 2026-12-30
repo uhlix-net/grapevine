@@ -199,8 +199,12 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     walk(document.body, 0);
     if (window.ipc) window.ipc.postMessage('dump|' + location.pathname.replace(/\/[A-Za-z0-9_-]{6,}$/, '/ID') + '\n' + out.join('\n'));
   };
-  // Opens the list of archived chats from the page's main menu.
+  // Reads Google's Archived list and posts it as 'archivelist|ok|<records>' (or 'fail'). The
+  // page is left there for the app to send back, so until then its list isn't the inbox.
+  let readingArchive = false;
   window.__smsDeskArchived = async () => {
+    const post = (state, rows) => { if (window.ipc) window.ipc.postMessage('archivelist|' + state + '|' + rows); };
+    const ids = () => convAnchors().map(a => a.getAttribute('href'));
     const find = () => [...document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .mat-menu-item, nav a, nav button')]
       .find(e => /^archived( conversations| messages)?$/i.test(itemText(e)));
     let hit = find();
@@ -209,8 +213,25 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       if (menu) menu.click();
       for (let i = 0; i < 30 && !hit; i++) { await sleep(100); hit = find(); }
     }
-    if (hit) hit.click();
-    if (window.ipc) window.ipc.postMessage('archived|' + (hit ? 'ok' : 'fail'));
+    if (!hit) return post('fail', '');
+    const inbox = new Set(ids());
+    readingArchive = true;
+    hit.click();
+    let last = null, stable = 0;
+    for (let i = 0; i < 60; i++) {
+      await sleep(150);
+      const now = ids();
+      // Still (partly) the inbox: the click did nothing yet.
+      if (now.some(h => inbox.has(h))) { stable = 0; continue; }
+      const items = document.querySelectorAll('mws-conversation-list-item').length;
+      const mark = items + ':' + now.join(',');
+      stable = mark === last ? stable + 1 : 0;
+      last = mark;
+      if (now.length && stable >= 3) return post('ok', readChats());
+      // Empty only when it stays empty; chats without a readable link are a failure.
+      if (!now.length && stable >= 10) return post(items ? 'fail' : 'ok', '');
+    }
+    post('fail', '');
   };
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
@@ -946,7 +967,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const msg = 'status|' + (listShown ? '2' : onList ? '1' : '0') + '|' + location.href;
       if (msg !== last && window.ipc) { last = msg; window.ipc.postMessage(msg); }
       const chats = readChats();
-      if (chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }
+      if (!readingArchive && chats !== lastChats && window.ipc) { lastChats = chats; window.ipc.postMessage('chats|' + chats); }
       const away = useHere() ? '1' : '0';
       if (away !== lastAway && window.ipc) { lastAway = away; window.ipc.postMessage('elsewhere|' + away); }
       if (hideList) applyHide();
@@ -1012,6 +1033,8 @@ pub struct Args {
     pub sample_google: bool,
     /// `--sample-elsewhere` (with `--sample-chats`): Messages is active on another computer.
     pub sample_elsewhere: bool,
+    /// `--show-archived` (with `--sample-chats`): the archived section, turned on and open.
+    pub show_archived: bool,
     /// `--show-photo` (with `--sample-chats`): open the sample picture large.
     pub show_photo: bool,
     /// `--show-new-chat` / `--show-contacts` (with `--sample-chats`): the New chat picker.
@@ -1157,6 +1180,7 @@ fn main() {
         ui_scale: arg_after(&args, "--ui-scale").and_then(|s| s.parse().ok()),
         sample_google: args.iter().any(|a| a == "--sample-google"),
         sample_elsewhere: args.iter().any(|a| a == "--sample-elsewhere"),
+        show_archived: args.iter().any(|a| a == "--show-archived"),
         show_photo: args.iter().any(|a| a == "--show-photo"),
         show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
         show_contacts: args.iter().any(|a| a == "--show-contacts"),

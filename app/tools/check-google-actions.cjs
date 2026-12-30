@@ -8,7 +8,7 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
     .split('STATUS_SCRIPT: &str = r#"')[1].split('"#;')[0];
 
 (async () => {
-    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: ["--disable-dev-shm-usage", "--disable-gpu", "--disable-software-rasterizer"] });
     try {
         const page = await browser.newPage();
         await page.route("**/*", route => route.fulfill({
@@ -19,7 +19,7 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
         await page.goto("https://messages.google.com/web/conversations");
         await page.evaluate(() => {
             window.results = [];
-            window.ipc = { postMessage: m => { if (/^(action|archived)\|/.test(m)) results.push(m); } };
+            window.ipc = { postMessage: m => { if (/^action\|/.test(m)) results.push(m); } };
             const item = (text, run) => {
                 const b = document.createElement("button");
                 b.setAttribute("role", "menuitem");
@@ -59,18 +59,8 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
         await seen(6);
         await page.evaluate(() => { document.querySelector("mws-conversation-list-item").remove(); document.getElementById("ask").remove(); });
         await seen(7);
-        await page.evaluate(() => __smsDeskArchived()); // no Archived entry: reports failure
-        await seen(8);
-        await page.evaluate(() => {
-            const a = document.createElement("button");
-            a.setAttribute("role", "menuitem");
-            a.textContent = "Archived";
-            a.onclick = () => { window.opened = true; };
-            document.body.append(a);
-            return __smsDeskArchived();
-        });
-        await seen(9);
-        assert.deepEqual(await page.evaluate(() => results), [
+        const actions = await page.evaluate(() => results.filter(m => m.startsWith("action|")));
+        assert.deepEqual(actions, [
             "action|ok|archive|Archive",
             "action|fail|archive|Google did not act on it",
             "action|fail|block|Google did not act on it",
@@ -78,10 +68,39 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             "action|kept|block|Block & report spam",
             "action|ask|block|Block & report spam",
             "action|done|block|Block & report spam",
-            "archived|fail",
-            "archived|ok",
         ]);
-        assert.equal(await page.evaluate(() => window.opened), true);
+        // The Archived list: none offered, ignored, read, empty, and unreadable.
+        const archive = async (clicked, rows) => {
+            await page.goto("https://messages.google.com/web/conversations");
+            await page.evaluate(() => {
+                window.results = [];
+                window.ipc = { postMessage: m => { if (/^(archivelist|chats)\|/.test(m)) results.push(m); } };
+            });
+            await page.addScriptTag({ content: script });
+            if (clicked !== null) await page.evaluate(([clicked, rows]) => {
+                const a = document.createElement("button");
+                a.setAttribute("role", "menuitem");
+                a.textContent = "Archived";
+                a.onclick = () => {
+                    if (!clicked) return;
+                    document.querySelectorAll("mws-conversation-list-item").forEach(e => e.remove());
+                    document.body.insertAdjacentHTML("beforeend", rows);
+                };
+                document.body.append(a);
+            }, [clicked, rows]);
+            await page.evaluate(() => __smsDeskArchived());
+            await page.waitForTimeout(1000);
+            return page.evaluate(() => results);
+        };
+        const row = (href, name) => `<mws-conversation-list-item><a href="${href}"><h2>${name}</h2></a></mws-conversation-list-item>`;
+        const lists = out => out.filter(m => m.startsWith("archivelist|"));
+        assert.deepEqual(lists(await archive(null)), ["archivelist|fail|"]);
+        assert.deepEqual(lists(await archive(false, "")), ["archivelist|fail|"]);
+        const read = await archive(true, row("/web/conversations/old1", "Old Friend"));
+        assert.match(lists(read)[0], /^archivelist\|ok\|old1\x1fOld Friend/);
+        assert.ok(!read.some(m => m.startsWith("chats|") && m.includes("old1")), "archived chats reached the inbox list");
+        assert.deepEqual(lists(await archive(true, "")), ["archivelist|ok|"]);
+        assert.deepEqual(lists(await archive(true, row("/web/elsewhere", "No link"))), ["archivelist|fail|"]);
         console.log("Google chat actions: ok");
     } finally {
         await browser.close();

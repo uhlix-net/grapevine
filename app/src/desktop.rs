@@ -127,15 +127,15 @@ struct Shared {
     new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
-    /// The page is listing archived chats, so its list is not the inbox.
-    viewing_archive: bool,
+    /// Google's archived chats, as last read from the page.
+    google_archived: Option<Vec<GoogleChat>>,
     /// Contacts listed on Google's new-chat screen.
     contacts: Vec<newchat::Contact>,
     /// A chat started there: its ID, or empty when it couldn't be.
     new_chat: Option<String>,
     /// Where the page wants a real click to start it.
     new_chat_click: Option<(f64, f64)>,
-    /// Whether the page's Archived list could be opened.
+    /// Whether the last reading of them worked, until the app has seen it.
     archive_result: Option<bool>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
     list_ready: bool,
@@ -257,8 +257,14 @@ struct DeskApp {
     hide_sent: Option<(bool, u32)>,
     /// The person asked to see Google's full page, its own chat list included.
     page_list_shown: bool,
-    /// Show archived Signal chats at the end of the list.
+    /// Settings > Display: offer archived chats at the end of the list.
+    show_archived_chats: bool,
+    /// That section is open.
     show_archived: bool,
+    /// Google's archived chats are wanted, are being read since then, or couldn't be.
+    archive_wanted: bool,
+    archive_reading: Option<Instant>,
+    archive_failed: bool,
     drawn: Option<(View, bool)>,
     google_action: Option<PageAction>,
     picker: Option<Picker>,
@@ -334,10 +340,11 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_elsewhere, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_elsewhere, show_archived: show_archived_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
             args;
         let sample_google = sample_google && sample_chats;
         let sample_elsewhere = sample_elsewhere && sample_chats;
+        let show_archived_arg = show_archived_arg && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
         let fresh = !sample_chats && settings_tab.is_none() && start_url == crate::HOME_URL
             && if screenshot.is_some() { show_setup && !signal_link_check } else { protocols::first_run(&crate::app_folder()) };
@@ -404,6 +411,12 @@ impl DeskApp {
         if sample_chats {
             view = fill_samples(ctx, &shared, &signal, sample_google, &previews);
             shared.lock().unwrap().elsewhere = sample_elsewhere;
+            if show_archived_arg {
+                shared.lock().unwrap().google_archived = Some(vec![GoogleChat {
+                    id: "sample-archived".into(), name: "Old landlord".into(),
+                    snippet: "Thanks for the keys".into(), time: "Dec 3".into(), unread: false,
+                }]);
+            }
             if show_photo {
                 let photo = crate::photo::Photo::new(b"sample-large");
                 photo.show(ctx, sample_picture([145, 195, 235], [250, 197, 135], [60, 105, 78]));
@@ -462,7 +475,11 @@ impl DeskApp {
             confirm_unlink: false,
             hide_sent: None,
             page_list_shown: false,
-            show_archived: false,
+            show_archived_chats: if sample_chats { show_archived_arg } else { theme::load_show_archived() },
+            show_archived: show_archived_arg,
+            archive_wanted: false,
+            archive_reading: None,
+            archive_failed: false,
             drawn: None,
             google_action: None,
             picker,
@@ -569,7 +586,7 @@ impl DeskApp {
                 if let Ok(mut s) = s_ipc.lock() {
                     // The new-chat screen lists no conversations; keep the ones known.
                     let empty_elsewhere = rest.is_empty() && s.url.contains("/conversations/new");
-                    if !s.viewing_archive && !empty_elsewhere {
+                    if !empty_elsewhere {
                         s.google_chats = combined::parse_google_report(rest);
                     }
                 }
@@ -622,9 +639,13 @@ impl DeskApp {
                     s.list_ready = true;
                 }
                 c_ipc.request_repaint();
-            } else if let Some(rest) = body.strip_prefix("archived|") {
+            } else if let Some(rest) = body.strip_prefix("archivelist|") {
+                let (state, rows) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
-                    s.archive_result = Some(rest == "ok");
+                    if state == "ok" {
+                        s.google_archived = Some(combined::parse_google_report(rows));
+                    }
+                    s.archive_result = Some(state == "ok");
                 }
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("action|") {
@@ -771,7 +792,6 @@ impl DeskApp {
 
     /// Back to the signed-in start screen (or the page, while not signed in).
     fn go_home(&mut self) {
-        self.leave_google_archive("");
         self.web_requested = false;
         self.view = View::Home;
         self.signal.send(Command::Open(None));
@@ -996,7 +1016,7 @@ impl DeskApp {
                 self.focus_compose = true;
                 self.signal.send(Command::Open(None));
                 if combined::safe_id(&row.key) {
-                    if self.leave_google_archive(&format!("/{}", row.key)) {
+                    if self.interrupt_archive_read(&format!("/{}", row.key)) {
                     } else if let Some(wv) = &self.webview {
                         // Open it on the page (out of sight), which then reports its messages:
                         // click the conversation there (instant), or go to its address.
@@ -1015,7 +1035,6 @@ impl DeskApp {
             }
             Source::Signal => {
                 // Clicking the open chat again also clears an unread mark set from its menu.
-                self.leave_google_archive("");
                 let same = self.view == View::SignalChat(row.key.clone());
                 self.web_requested = false;
                 if !same {
@@ -1101,6 +1120,13 @@ impl DeskApp {
         if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
             theme::save_compact(self.compact);
         }
+        if ui.checkbox(&mut self.show_archived_chats, "Show archived chats in the chat list").changed() {
+            self.show_archived = false;
+            self.archive_wanted = false;
+            if self.screenshot.is_none() {
+                theme::save_show_archived(self.show_archived_chats);
+            }
+        }
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Google Messages' own page has its own zoom buttons.").size(12.0).weak());
     }
@@ -1166,7 +1192,9 @@ impl DeskApp {
             RowAction::SignalDelete => self.confirm_delete = Some((key, row.name.clone())),
             RowAction::SignalArchive(on) => {
                 self.signal.send(Command::Archive { key, on });
-                self.notice(if on {
+                self.notice(if on && !self.show_archived_chats {
+                    "Archived on this computer. To see it, turn on archived chats in Settings > Display."
+                } else if on {
                     "Archived on this computer. It comes back when a new message arrives."
                 } else {
                     "Moved back to the chat list."
@@ -1205,6 +1233,9 @@ impl DeskApp {
                 }
             }
             "ok" => {
+                if action.act == "archive" && self.show_archived {
+                    self.archive_wanted = true;
+                }
                 if removes && open_now {
                     self.go_home();
                 }
@@ -1222,35 +1253,64 @@ impl DeskApp {
         }
     }
 
-    /// Google's archived chats are only listed by its own page.
-    fn open_google_archive(&mut self) {
-        self.show_web();
-        self.page_list_shown = true;
-        // The page's list is not the inbox now, so the app keeps the one it has.
-        self.shared.lock().unwrap().viewing_archive = true;
-        if let Some(wv) = &self.webview {
-            let _ = wv.evaluate_script("window.__smsDeskArchived&&window.__smsDeskArchived()");
+    /// Reads Google's archived chats when wanted: the page, out of sight, opens its own list,
+    /// reports it, and is sent back to where it was.
+    fn sync_archive(&mut self, ctx: &egui::Context) {
+        let result = self.shared.lock().unwrap().archive_result.take();
+        if let Some(started) = self.archive_reading {
+            if result.is_some() || started.elapsed() > Duration::from_secs(20) {
+                self.archive_reading = None;
+                self.archive_failed = result != Some(true);
+                let path = match &self.view {
+                    View::GoogleChat(id) if combined::safe_id(id) => format!("/{id}"),
+                    _ => String::new(),
+                };
+                self.send_page_back(&path);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            return;
+        }
+        // Not while the page is doing something else for the person.
+        let free = self.view != View::Web && self.google_action.is_none() && self.google_sending.is_none()
+            && self.picker.is_none() && !self.messages_elsewhere();
+        if self.archive_wanted && free && self.messages_connected() {
+            if let Some(wv) = &self.webview {
+                self.archive_wanted = false;
+                self.archive_failed = false;
+                self.archive_reading = Some(Instant::now());
+                let _ = wv.evaluate_script("window.__smsDeskArchived&&window.__smsDeskArchived()");
+                ctx.request_repaint();
+            }
         }
     }
 
-    /// Returns the page to the inbox (at `path` under it) if it was showing archived chats.
-    fn leave_google_archive(&mut self, path: &str) -> bool {
-        if !std::mem::take(&mut self.shared.lock().unwrap().viewing_archive) {
-            return false;
-        }
-        self.page_list_shown = false;
+    /// Returns the page to the inbox, or to the conversation at `path` under it.
+    fn send_page_back(&mut self, path: &str) {
         if let Some(wv) = &self.webview {
             let _ = wv.evaluate_script(&format!(
                 "location.href='https://messages.google.com/web/conversations{path}'"
             ));
         }
+        self.google_opened = Some(Instant::now());
+    }
+
+    /// Opening a chat while the archive is being read: go there now, and read again after.
+    fn interrupt_archive_read(&mut self, path: &str) -> bool {
+        if self.archive_reading.take().is_none() {
+            return false;
+        }
+        self.archive_wanted = true;
+        self.send_page_back(path);
         true
     }
 
     fn rows(&self) -> Vec<Row> {
         // A service that's turned off keeps its chats out of the list.
+        let mut archived = Vec::new();
         let google = if self.is_on(Source::Messages) {
             let s = self.shared.lock().unwrap();
+            archived = s.google_archived.clone().unwrap_or_default();
             let mut chats = s.google_chats.clone();
             for chat in &mut chats {
                 chat.unread |= s.edited_chats.contains(&chat.id);
@@ -1258,7 +1318,10 @@ impl DeskApp {
             chats
         } else { Vec::new() };
         let sig = if self.is_on(Source::Signal) { self.signal.lock().chats.clone() } else { Vec::new() };
-        combined::merge(&google, &sig, chrono::Local::now())
+        let now = chrono::Local::now();
+        let mut rows = combined::merge(&google, &sig, now);
+        rows.extend(combined::archived_rows(&archived, &google, now));
+        rows
     }
 
     fn sidebar_footer(&mut self, ui: &mut egui::Ui) {
@@ -1351,10 +1414,6 @@ impl DeskApp {
                     self.page_list_shown = true;
                 }
                 if connected && ui.add(ghost("Back to chats")).clicked() {
-                    if self.leave_google_archive("") {
-                        self.go_home();
-                        return;
-                    }
                     self.page_list_shown = false;
                     self.web_requested = false;
                     match self.open_google_id() {
@@ -1520,12 +1579,20 @@ impl DeskApp {
         let needle = self.filter.trim().to_lowercase();
         let filter = self.chat_filter;
         let matches = |row: &Row| filter.matches(row, &needle);
-        let archived_count = rows.iter().filter(|r| r.archived && matches(r)).count();
+        let offer_archived = self.show_archived_chats;
+        let archived_count = if offer_archived { rows.iter().filter(|r| r.archived && matches(r)).count() } else { 0 };
+        let google_archive = offer_archived && filter != ChatFilter::Service(Source::Signal)
+            && self.is_on(Source::Messages) && (messages_connected || self.sample_chats);
+        let (archive_loaded, archive_busy, archive_failed) = (
+            self.shared.lock().unwrap().google_archived.is_some(),
+            self.archive_wanted || self.archive_reading.is_some(),
+            self.archive_failed,
+        );
         let row_height = if self.compact { 54.0 } else { 68.0 };
         let open_menu = std::mem::take(&mut self.open_sample_menu);
         let mut clicked: Option<Row> = None;
         let mut action: Option<(Row, RowAction)> = None;
-        let mut open_archive = false;
+        let mut read_archive = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let mut shown = 0;
@@ -1560,30 +1627,28 @@ impl DeskApp {
                 shown += 1;
                 draw(ui, row);
             }
-            if archived_count > 0 {
+            if offer_archived && (archived_count > 0 || google_archive) {
                 ui.add_space(8.0);
-                let label = if show_archived {
-                    "Hide archived Signal chats".to_owned()
-                } else {
-                    format!("Archived Signal chats ({archived_count})")
-                };
-                let archive_label = egui::RichText::new(format!("{}  {label}", if show_archived { "▼" } else { "▶" })).size(12.5).color(ui.visuals().weak_text_color());
-                if ui.add(egui::Button::new(archive_label).frame(false)).clicked() {
+                let label = format!("{}  Archived chats", if show_archived { "▼" } else { "▶" });
+                let label = egui::RichText::new(label).size(12.5).color(ui.visuals().weak_text_color());
+                if ui.add(egui::Button::new(label).frame(false)).clicked() {
                     self.show_archived = !show_archived;
+                    read_archive = !show_archived && google_archive;
                 }
                 if show_archived {
                     for row in rows.iter().filter(|r| r.archived && matches(r)) {
                         shown += 1;
                         draw(ui, row);
                     }
-                }
-            }
-
-            if filter != ChatFilter::Service(Source::Signal) && self.is_on(Source::Messages) && self.messages_connected() {
-                ui.add_space(8.0);
-                let label = egui::RichText::new("▶  Archived Messages chats").size(12.5).color(ui.visuals().weak_text_color());
-                if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                    open_archive = true;
+                    if google_archive && archive_busy {
+                        hint(ui, "Reading Google's archived chats…");
+                    } else if google_archive && archive_failed {
+                        read_archive = hint_button(ui, "Google's archived chats couldn't be read.", "Retry");
+                    } else if google_archive && !archive_loaded {
+                        read_archive = hint_button(ui, "Google's archived chats haven't been read yet.", "Read now");
+                    } else if archived_count == 0 {
+                        hint(ui, "No archived chats.");
+                    }
                 }
             }
 
@@ -1614,8 +1679,8 @@ impl DeskApp {
                 _ => {}
             }
         });
-        if open_archive {
-            self.open_google_archive();
+        if read_archive {
+            self.archive_wanted = true;
         }
         if let Some(row) = clicked {
             self.open_row(&row);
@@ -2044,7 +2109,8 @@ impl DeskApp {
         let page_id = self.open_google_id();
         let (name, conv) = {
             let s = self.shared.lock().unwrap();
-            let name = s.google_chats.iter().find(|c| c.id == id).map(|c| c.name.clone());
+            let name = s.google_chats.iter().chain(s.google_archived.iter().flatten())
+                .find(|c| c.id == id).map(|c| c.name.clone());
             let conv = s
                 .google_conv
                 .as_ref()
@@ -2817,7 +2883,7 @@ impl DeskApp {
         // Only services that are on count.
         let (sig_unread, incoming): (u32, u64) = if self.is_on(Source::Signal) {
             let s = self.signal.lock();
-            (s.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum(), s.incoming)
+            (s.chats.iter().filter(|c| !c.muted && !c.archived).map(|c| c.unread).sum(), s.incoming)
         } else {
             (0, 0)
         };
@@ -2942,10 +3008,7 @@ impl eframe::App for DeskApp {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
-        let archive = self.shared.lock().unwrap().archive_result.take();
-        if archive == Some(false) {
-            self.notice("Google's Archived list couldn't be opened from here. Use the menu at the top of its list.");
-        }
+        self.sync_archive(&ctx);
 
         // Real typing couldn't be used: send it the old way (whose result comes back as usual).
         let fallback = self.shared.lock().unwrap().send_fallback.take();
@@ -3108,7 +3171,7 @@ impl eframe::App for DeskApp {
             View::Web if self.page_ready(&ctx) && self.settings_tab.is_none() && !self.update_prompt_showing()
                 && !matches!(self.setup, Some(Setup::Checking | Setup::Choose | Setup::Connected(_))) => 1,
             View::GoogleChat(_) => 2,
-            _ if self.google_action.is_some() => 2,
+            _ if self.google_action.is_some() || self.archive_reading.is_some() => 2,
             _ => 0,
         };
         if let Some(wv) = &self.webview {
@@ -3320,6 +3383,8 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
         }
     };
     match row.source {
+        // The page's menu actions only reach chats in its inbox.
+        Source::Messages if row.archived => item(ui, "Open in Google's page", RowAction::GooglePage),
         Source::Messages => {
             item(ui, "Archive", RowAction::Google("archive"));
             item(ui, "Block & report", RowAction::Google("block"));
@@ -3832,13 +3897,14 @@ fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) 
 /// showing earlier messages for a moment. Such a frame is laid out again instead.
 fn keep_bottom<R>(ui: &egui::Ui, list: &egui::scroll_area::ScrollAreaOutput<R>) {
     let id = list.id.with("content-height");
-    let height = list.content_size.y;
+    // What is hidden above: it changes with the content and with the space the list has.
+    let height = list.content_size.y - list.inner_rect.height();
     let before = ui.data_mut(|d| {
         let before = d.get_temp::<f32>(id);
         d.insert_temp(id, height);
         before
     });
-    let at_bottom = list.state.unclamped_offset().y >= height - list.inner_rect.height() - 1.0;
+    let at_bottom = list.state.unclamped_offset().y >= height - 1.0;
     if at_bottom && before.is_some_and(|b| (b - height).abs() > 0.5) {
         ui.ctx().request_discard("chat changed height");
     }

@@ -13,7 +13,7 @@ pub enum Source {
 }
 
 /// A Google Messages chat as the page lists it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct GoogleChat {
     pub id: String,
     pub name: String,
@@ -241,6 +241,14 @@ pub fn merge(google: &[GoogleChat], signal: &[signal::Chat], now: DateTime<Local
     rows
 }
 
+/// Google's archived conversations, leaving out any the inbox lists too.
+pub fn archived_rows(archived: &[GoogleChat], inbox: &[GoogleChat], now: DateTime<Local>) -> Vec<Row> {
+    let only: Vec<GoogleChat> = archived.iter().filter(|a| !inbox.iter().any(|i| i.id == a.id)).cloned().collect();
+    let mut rows = merge(&only, &[], now);
+    rows.iter_mut().for_each(|r| r.archived = true);
+    rows
+}
+
 /// A short time like Google shows: "10:42 AM" today, "Mon" this week, "Dec 3" earlier,
 /// "12/3/24" before this year.
 pub fn time_label(ms: i64, now: DateTime<Local>) -> String {
@@ -442,6 +450,13 @@ mod tests {
         let mut other = conv(vec![item("b", false)]);
         other.id = "other".into();
         assert!(!has_new_incoming(&old, &other));
+    }
+
+    #[test]
+    fn archived_google_chats_are_marked_and_not_repeated() {
+        let chat = |id: &str| GoogleChat { id: id.into(), name: id.into(), ..Default::default() };
+        let rows = archived_rows(&[chat("old"), chat("back")], &[chat("back")], chrono::Local::now());
+        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.archived)).collect::<Vec<_>>(), [("old", true)]);
     }
 
     #[test]

@@ -96,6 +96,8 @@ pub struct GoogleItem {
     pub quote: String,
     /// How the page names this message, so a reply can find it again after more arrive.
     pub key: String,
+    /// Emoji reactions to it, with how many people chose each.
+    pub reactions: Vec<(String, u32)>,
 }
 
 /// The conversation open on the page.
@@ -108,7 +110,8 @@ pub struct GoogleConv {
 }
 
 /// Reads "<id>|<found>|<records>": records split by \x1e, fields by \x1f (kind, sent, sender,
-/// text, time, media (sent is "0" or "1", with p, s, d or r for the status), and then optionally the quoted message and the message's key, followed by JPEG thumbnails).
+/// text, time, media (sent is "0" or "1", with p, s, d or r for the status), and then optionally the quoted message and the message's key and
+/// its reactions ("emoji=count,..."), followed by JPEG thumbnails).
 pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
     let mut parts = body.splitn(3, '|');
     let id = parts.next()?;
@@ -140,7 +143,7 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
                 text: f[3].trim().to_owned(),
                 time: f[4].trim().to_owned(),
                 photos: if f[0] == "m" && f[5] == "Photo" {
-                    let photos: Vec<_> = f.iter().skip(8).filter(|s| !s.is_empty() && s.len() <= 262144)
+                    let photos: Vec<_> = f.iter().skip(9).filter(|s| !s.is_empty() && s.len() <= 262144)
                         .take(remaining.min(8)).map(|s| crate::photo::Photo::new(s.as_bytes())).collect();
                     remaining -= photos.len();
                     photos
@@ -148,11 +151,23 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
                 media: f[5].trim().to_owned(),
                 quote: f.get(6).map(|q| q.trim().to_owned()).unwrap_or_default(),
                 key: f.get(7).map(|k| k.trim().to_owned()).filter(|k| safe_key(k)).unwrap_or_default(),
+                reactions: f.get(8).map(|r| parse_reactions(r)).unwrap_or_default(),
             };
             (matches!(f[0], "d" | "m") && !(item.text.is_empty() && item.media.is_empty())).then_some(item)
         })
         .collect();
     Some(GoogleConv { id: id.to_owned(), found, items })
+}
+
+fn parse_reactions(field: &str) -> Vec<(String, u32)> {
+    field
+        .split(',')
+        .filter_map(|one| {
+            let (emoji, count) = one.split_once('=')?;
+            (!emoji.is_empty() && emoji.len() <= 40).then(|| (emoji.to_owned(), count.parse().unwrap_or(1)))
+        })
+        .take(12)
+        .collect()
 }
 
 /// Google's conversation ids are plain letters, digits, '-' and '_'; anything else is refused
@@ -343,12 +358,13 @@ mod tests {
     #[test]
     fn google_status_comes_with_the_sent_field() {
         let body = "c1|1|m\x1f1r\x1f\x1fa\x1f9:00 AM\x1f\x1f\x1fk1\x1em\x1f1d\x1f\x1fb\x1f\x1f\x1e\
-                    m\x1f1s\x1f\x1fc\x1f\x1f\x1em\x1f1\x1f\x1fd\x1f\x1f\x1em\x1f0\x1f\x1fe\x1f\x1f\x1em\x1f1r\x1f\x1f\x1f\x1fPhoto\x1f\x1fk6\x1fAAAA";
+                    m\x1f1s\x1f\x1fc\x1f\x1f\x1em\x1f1\x1f\x1fd\x1f\x1f\x1em\x1f0\x1f\x1fe\x1f\x1f\x1em\x1f1r\x1f\x1f\x1f\x1fPhoto\x1f\x1fk6\x1f\u{1F44D}=2,x\x1fAAAA";
         let c = parse_google_messages(body).unwrap();
         let got: Vec<_> = c.items.iter().map(|i| (i.outgoing, i.status)).collect();
         use signal::Status::*;
         assert_eq!(got, [(true, Read), (true, Delivered), (true, Sent), (true, None), (false, None), (true, Read)]);
         assert_eq!((c.items[5].key.as_str(), c.items[5].photos.len()), ("k6", 1));
+        assert_eq!(c.items[5].reactions, [("\u{1F44D}".to_owned(), 2)]);
     }
 
     fn now() -> DateTime<Local> {

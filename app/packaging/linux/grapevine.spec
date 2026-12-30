@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.2~rc1-40
+- Received Google Messages can be reacted to, and their reactions are shown.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1-39
 - 0.5.1 release: in-app updates, message status marks, Display settings, unread sync and archived chats.
 

@@ -475,6 +475,24 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     return k.replace(/[^A-Za-z0-9_:.-]/g, '').slice(0, 100);
   };
   const wrappers = () => { const l = msgList(); return l ? [...l.querySelectorAll('mws-message-wrapper')] : []; };
+  // The reactions on a message, as 'emoji=count,...'. Google animates its usual reactions, so
+  // their badges hold no emoji: the page's screen-reader text names them ("Ann reacted with like.").
+  const REACTION_WORDS = { like: '\u{1F44D}', love: '\u2764\uFE0F', laugh: '\u{1F602}', surprised: '\u{1F62E}',
+    sad: '\u{1F622}', angry: '\u{1F621}', dislike: '\u{1F44E}', questioning: '\u{1F914}' };
+  const pictograph = s => /^[^a-z0-9 ,=]*\p{Extended_Pictographic}[^a-z0-9 ,=]*$/iu.test(s || '') ? s : '';
+  const reactionsOf = w => {
+    const badges = [...w.querySelectorAll('mw-message-reactions-display [data-e2e-reaction]')];
+    if (!badges.length) return '';
+    const said = [...new Set([w, ...w.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label') || ''))].join(' ');
+    const words = [...said.matchAll(/ reacted with ([^.]{1,16})\./g)].map(m => m[1].trim());
+    return badges.map((b, i) => {
+      const e = b.querySelector('[data-e2e-reaction-emoji]');
+      const shown = e ? pictograph(clean(e.textContent)) || pictograph(e.querySelector('img')?.getAttribute('alt')) : '';
+      const emoji = shown || REACTION_WORDS[words[i]] || pictograph(words[i]) || '\u2754';
+      const count = parseInt(b.querySelector('.msg-reactions-badge-count')?.textContent, 10) || 1;
+      return emoji + '=' + count;
+    }).join(',');
+  };
   const readConv = () => {
     const id = convId();
     if (!id) return '';
@@ -527,7 +545,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (text === clean(time)) text = '';
       }
       if (!text && !media) return;
-      out.push(['m', outgoing ? '1' + statusOf(w) : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
+      out.push(['m', outgoing ? '1' + statusOf(w) : '0', sender, text, clean(time), media, quote, msgKey(w), reactionsOf(w), ...photos].join('\x1f'));
     });
     return id + '|1|' + out.reverse().join('\x1e');
   };
@@ -939,6 +957,82 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         '; box ' + (isArea ? 'textarea' : 'editable') + (kind ? ' "' + kind + '"' : '') + ', text put by ' + putBy);
     } catch (e) { post(false, String((e && e.message) || e)); }
   };
+  // The page shows a message's buttons while the pointer is on it: point at the message
+  // and everything it sits in, from the inside out.
+  const pointAt = (w, target) => {
+    const r = target.getBoundingClientRect();
+    const at = { bubbles: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    for (let e = target; e && e !== w.parentElement; e = e.parentElement)
+      for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'])
+        e.dispatchEvent(new MouseEvent(t, { ...at, bubbles: !t.endsWith('enter') }));
+  };
+  // Adds (or, if already chosen, takes back) a reaction through the page's own control.
+  // Only the message with exactly this key will do. Reports 'react|ok|' or 'react|fail|<why>'.
+  window.__smsDeskReact = async (id, key, emoji) => {
+    const post = why => { if (window.ipc) window.ipc.postMessage('react|' + (why ? 'fail|' + clean(why) : 'ok|')); };
+    const picker = () => document.querySelector('[data-e2e-message-reactions-selector]');
+    const close = () => {
+      if (!picker()) return;
+      picker().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      const bd = document.querySelector('.cdk-overlay-backdrop'); if (bd) bd.click();
+      else if (picker()) document.body.click();
+    };
+    const find = () => {
+      const found = convId() === id && key ? wrappers().filter(x => msgKey(x) === key) : [];
+      return found.length === 1 ? found[0] : null;
+    };
+    const until = async (get, tries) => {
+      for (let i = 0; i < tries; i++) { const v = get(); if (v) return v; await sleep(100); }
+      return null;
+    };
+    const plain = s => (s || '').replace(/\uFE0F/g, '');
+    try {
+      const w = find();
+      if (!w) return post('the message is no longer on the page');
+      close();
+      w.scrollIntoView({ block: 'center' });
+      await sleep(120);
+      const target = w.querySelector('mws-message-part-content, .text-msg-content, mws-text-message-part') || w;
+      const MENU = '[data-e2e-message-reactions-menu]';
+      const opener = await until(() => {
+        pointAt(w, target);
+        const box = w.getBoundingClientRect();
+        return w.querySelector(MENU) || [...document.querySelectorAll(MENU)].find(b => {
+          const r = b.getBoundingClientRect(), y = r.top + r.height / 2;
+          return r.height > 0 && y > box.top && y < box.bottom;
+        });
+      }, 12);
+      if (!opener) {
+        const seen = [...new Set([...w.querySelectorAll('button, [role="button"]')]
+          .map(b => clean(b.getAttribute('aria-label') || itemText(b) || '').slice(0, 30)).filter(Boolean))].slice(0, 6).join(', ');
+        return post('no reaction button was found on that message (buttons seen: ' + (seen || 'none') + ')');
+      }
+      opener.click();
+      if (!await until(picker, 20)) return post("Google's reaction list didn't open");
+      const choices = [...picker().querySelectorAll('[data-e2e-message-reaction]')];
+      const choice = choices.find(b => plain(b.getAttribute('data-e2e-message-reaction')) === plain(emoji));
+      if (!choice) {
+        const offered = choices.map(b => b.getAttribute('data-e2e-message-reaction')).join(' ');
+        close();
+        return post('Google does not offer ' + emoji + ' here (offered: ' + (offered || 'none') + ')');
+      }
+      if (find() !== w) { close(); return post('the chat changed before the reaction was sent'); }
+      const before = reactionsOf(w);
+      const changed = () => { const now = find(); return now && reactionsOf(now) !== before; };
+      const pressed = choice.getAttribute('aria-pressed');
+      choice.click();
+      // Google took the click if the list closed, the choice flipped or the badges changed.
+      const taken = () => !picker() || !choice.isConnected || choice.getAttribute('aria-pressed') !== pressed || changed();
+      // Otherwise one real click. Only then: a second click on a taken choice would undo it.
+      if (!await until(taken, 60) && window.ipc) {
+        const r = choice.getBoundingClientRect();
+        window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      }
+      const done = await until(changed, 50);
+      close();
+      post(done ? '' : "Google didn't show the reaction");
+    } catch (e) { close(); post(String((e && e.message) || e)); }
+  };
   // Replies to one message: finds it (by its key, else the nth message from the end, checked
   // against the start of its text), opens the page's own Reply for it, then sends as usual.
   // The page offers Reply only in RCS chats; elsewhere this reports 'send|fail|noreply'.
@@ -973,13 +1067,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const target = w.querySelector('mws-message-part-content, .text-msg-content, mws-text-message-part') || w;
       // The page shows a message's buttons while the pointer is on it: point at the message
       // and everything it sits in, from the inside out.
-      const hover = () => {
-        const r = target.getBoundingClientRect();
-        const at = { bubbles: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-        for (let e = target; e && e !== w.parentElement; e = e.parentElement)
-          for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'])
-            e.dispatchEvent(new MouseEvent(t, { ...at, bubbles: !t.endsWith('enter') }));
-      };
+      const hover = () => pointAt(w, target);
       hover();
       await sleep(250);
       const REPLY = editing ? /^edit( message)?$/i : /\breply\b/i;

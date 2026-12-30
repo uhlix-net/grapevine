@@ -48,6 +48,8 @@ const EMOJI: &[(&str, &str)] = &[
 
 /// One tap reactions on a Signal message.
 const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
+/// The ones Google Messages offers.
+const GOOGLE_REACTIONS: &[&str] = &["👍", "❤️", "😂", "😮", "😢", "😡"];
 
 #[cfg(any(windows, target_os = "macos"))]
 fn web_bounds(px: [i32; 4]) -> wry::Rect {
@@ -127,6 +129,8 @@ struct Shared {
     new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
+    /// Why the last Google reaction wasn't added.
+    react_failed: Option<String>,
     /// Google's archived chats, as last read from the page.
     google_archived: Option<Vec<GoogleChat>>,
     /// Why the last reading failed.
@@ -669,6 +673,11 @@ impl DeskApp {
                         s.google_archived = Some(combined::parse_google_report(rows));
                     }
                     s.archive_result = Some(state == "ok");
+                }
+                c_ipc.request_repaint();
+            } else if let Some(why) = body.strip_prefix("react|fail|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.react_failed = Some(why.chars().take(160).collect());
                 }
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("action|") {
@@ -2112,8 +2121,8 @@ impl DeskApp {
                         let mark = (m.status != signal::Status::None
                             && (!time.is_empty() || messages.get(i+1).is_none_or(|n| !n.outgoing || n.status != m.status)))
                             .then_some(m.status);
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), m.files.len(), &time, mark));
-                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, ready, ready, &previews)) {
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, &m.reactions, photo_layout(m), m.files.len(), &time, mark));
+                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, if ready { QUICK_REACTIONS } else { &[] }, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
                             }
@@ -2306,14 +2315,25 @@ impl DeskApp {
                             editable: it.outgoing && it.media.is_empty() && !it.key.is_empty(),
                             sender: if it.outgoing { String::new() } else { it.sender.clone() },
                             time_ms: i as u64,
+                            // Names the message for its popup and badges, which `i` can't.
+                            author: it.key.clone(),
+                            reactions: it.reactions.clone(),
                             quote,
                             ..Default::default()
                         };
                         let stamp = combined::google_stamp(&c.items, i);
                         let mark = (it.outgoing && it.status != signal::Status::None).then_some(it.status);
-                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m), mark));
-                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, mark, false, ready, &previews));
-                        if matches!(action, Some(BubbleAction::Edit)) {
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m), mark, &m.reactions));
+                        let choices = if ready && !it.outgoing && !it.key.is_empty() { GOOGLE_REACTIONS } else { &[] };
+                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, mark, choices, ready, &previews));
+                        if let Some(BubbleAction::React(emoji)) = &action {
+                            if let Some(wv) = &self.webview {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.__smsDeskReact&&window.__smsDeskReact({},{},{})",
+                                    js_string(id), js_string(&it.key), js_string(emoji)
+                                ));
+                            }
+                        } else if matches!(action, Some(BubbleAction::Edit)) {
                             open_page = true;
                             if let Some(wv) = &self.webview {
                                 let _ = wv.evaluate_script(&format!(
@@ -2343,7 +2363,7 @@ impl DeskApp {
                     }
                     if let Some((text, _)) = &self.google_sending {
                         let m = signal::Message { text: text.clone(), outgoing: true, time_ms: u64::MAX, ..Default::default() };
-                        bubble(ui, &m, pal, "Sending…", None, false, false, &previews);
+                        bubble(ui, &m, pal, "Sending…", None, &[], false, &previews);
                     }
                 });
             keep_bottom(ui, &chat);
@@ -3072,6 +3092,10 @@ impl eframe::App for DeskApp {
         self.fix_view();
 
         // How a chat-menu action on the Google page went.
+        let failed = self.shared.lock().unwrap().react_failed.take();
+        if let Some(why) = failed {
+            self.notice(format!("Couldn't react: {why}."));
+        }
         let result = self.shared.lock().unwrap().action_result.take();
         if let Some((state, _act, text)) = result {
             self.page_action_report(&state, &text);
@@ -3995,7 +4019,8 @@ fn photo_layout(m: &signal::Message) -> Vec<egui::TextureId> {
 }
 
 /// One message bubble with the message it quotes (if it's a reply) and its reactions. Hovering
-/// shows small buttons beside it: a smiley that offers quick reactions (`can_react`) and a
+/// shows small buttons beside it: a smiley that offers quick reactions (`choices`, empty when
+/// it can't be reacted to) and a
 /// Reply arrow (`can_reply`). Returns what was picked.
 fn bubble(
     ui: &mut egui::Ui,
@@ -4003,10 +4028,11 @@ fn bubble(
     pal: &Palette,
     time: &str,
     mark: Option<signal::Status>,
-    can_react: bool,
+    choices: &[&str],
     can_reply: bool,
     previews: &Previews,
 ) -> Option<BubbleAction> {
+    let can_react = !choices.is_empty();
     let max_w = (ui.available_width() * 0.72).max(140.0);
     // A file's name isn't a link to preview.
     let link = if m.attachment_only { LinkView::None } else { bubble_link(m, previews) };
@@ -4204,7 +4230,7 @@ fn bubble(
             }
         }
         if tool == Tool::Edit {
-            if resp.on_hover_text(if can_react { "Edit message" } else { "Edit in Google Messages if available" }).clicked() {
+            if resp.on_hover_text(if can_react && choices != GOOGLE_REACTIONS { "Edit message" } else { "Edit in Google Messages if available" }).clicked() {
                 picked = Some(BubbleAction::Edit);
             }
             continue;
@@ -4222,7 +4248,7 @@ fn bubble(
             .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::BOTTOM_END])
             .show(|ui| {
                 ui.horizontal(|ui| {
-                    for e in QUICK_REACTIONS {
+                    for e in choices {
                         let chosen = m.mine.as_deref() == Some(*e);
                         let b = egui::Button::new(egui::RichText::new(*e).size(22.0))
                             .frame(chosen)
@@ -4273,11 +4299,20 @@ fn bubble(
             let r = Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, chip_h));
             x += w + gap;
             let id = egui::Id::unique(("reaction", m.time_ms, m.author.as_str(), e.as_str()));
-            let resp = ui.interact(r, id, if can_react { Sense::click() } else { Sense::hover() });
+            // Google's own list limits which of its badges can be chosen.
+            let google = choices == GOOGLE_REACTIONS;
+            let usable = can_react && (!google || choices.contains(&e.as_str()));
+            let resp = ui.interact(r, id, if usable { Sense::click() } else { Sense::hover() });
             let mine = m.mine.as_deref() == Some(e.as_str());
             let p = ui.painter();
             p.galley(r.center() - g.size() / 2.0, g, v.text_color());
-            let resp = resp.on_hover_text(if mine { "Your reaction (click to take back)" } else { "Add this reaction" });
+            let resp = resp.on_hover_text(match (usable, google, mine) {
+                (false, _, _) => "Reaction",
+                // The page doesn't say which reactions are this account's.
+                (true, true, _) => "Add or take back this reaction",
+                (true, false, true) => "Your reaction (click to take back)",
+                (true, false, false) => "Add this reaction",
+            });
             if resp.clicked() {
                 picked = Some(BubbleAction::React(e));
             }
@@ -4841,6 +4876,9 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
         let mut moved = item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", "");
         moved.status = signal::Status::Read;
         answer.quote = "Dentist office: Reminder: appointment tomorrow at 9:30".into();
+        let mut reminder = item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", "");
+        reminder.key = "sample-reacted".into();
+        reminder.reactions = vec![("👍".into(), 2), ("😡".into(), 1)];
         let conv = GoogleConv {
             id: "s1".into(),
             found: true,
@@ -4851,7 +4889,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
                 item(true, false, "Today", "", ""),
                 item(false, false, "Done 👍 Here is the map to our new office: https://example.com/maps/new-office/parking-and-entrance", "8:02 AM", ""),
                 item(false, false, "", "8:02 AM", "Photo"),
-                item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", ""),
+                reminder,
                 answer,
             ],
         };

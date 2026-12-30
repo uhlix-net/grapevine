@@ -160,6 +160,8 @@ async fn receipts(manager: &Mgr, thread: &Thread, me: &uuid_type::Uuid, oldest: 
 #[derive(Clone, Debug, Default)]
 pub struct Message {
     pub photos: Vec<crate::photo::Photo>,
+    /// Attachments that aren't photos.
+    pub files: Vec<crate::files::FileRef>,
     pub attachment_only: bool,
     pub editable: bool,
     pub edited: bool,
@@ -225,6 +227,8 @@ pub enum Command {
     /// Show this chat's messages (None closes it) and mark it read.
     Open(Option<String>),
     /// Send text or an image with an optional caption and quote.
+    /// Download a chat's file and open it.
+    SaveFile(crate::files::FileRef),
     Send { key: String, text: String, photo: Option<(u64, Arc<crate::photo::ClipboardImage>)>, quote: Option<QuoteRef>, preview: Option<Arc<crate::linkpreview::Card>> },
     Edit { key: String, target_ms: u64, text: String },
     /// React to a message with an emoji (`remove` takes this account's reaction back).
@@ -672,6 +676,26 @@ async fn handle(
             }
             dirty.set(true);
         }
+        Command::SaveFile(file) => {
+            let manager = manager.clone();
+            let ctx = ui.ctx.clone();
+            tokio::task::spawn_local(async move {
+                use crate::files::State;
+                let download = manager.get_attachment(&file.pointer);
+                let saved = match tokio::time::timeout(Duration::from_secs(300), download).await {
+                    Ok(Ok(bytes)) if bytes.len() <= crate::files::LIMIT => crate::files::save(&file.name, &bytes).ok(),
+                    _ => None,
+                };
+                match saved {
+                    Some(path) => {
+                        crate::shell::open_download(&path);
+                        file.set(State::Saved(path));
+                    }
+                    None => file.set(State::Failed),
+                }
+                ctx.request_repaint();
+            });
+        }
         Command::Send { key, text, photo, quote, preview } => {
             let unquotable = quote.as_ref().is_some_and(|q| uuid_type::Uuid::parse_str(&q.author).is_err());
             let token = photo.as_ref().map(|(id, _)| *id);
@@ -956,6 +980,10 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
         let s = ui.state.lock().unwrap_or_else(|e| e.into_inner());
         s.messages.iter().flat_map(|m| m.photos.iter().cloned()).collect()
     };
+    let previous_files: Vec<_> = {
+        let s = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.messages.iter().flat_map(|m| m.files.iter().cloned()).collect()
+    };
     let oldest = contents.iter().filter(|c| text_of(c, me).is_some_and(|(_, out)| out)).map(|c| c.timestamp()).min();
     let (seen, others) = match oldest {
         Some(oldest) => receipts(manager, &thread, me, oldest).await,
@@ -1009,6 +1037,7 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
         let link = link_of(revision.unwrap_or(c));
         let mut photos = Vec::new();
         let mut attachment_only = false;
+        let mut files = Vec::new();
         if let Some(dm) = original_data(c).filter(|dm| !dm.is_view_once.unwrap_or(false)) {
             // Contents are newest first. Reserve the budget for recent photos.
             for a in dm.attachments.iter().filter(|a| is_photo(a)).take(remaining) {
@@ -1021,7 +1050,13 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
                 photos.push(photo);
             }
             remaining -= photos.len();
-            attachment_only = !photos.is_empty() && photos.len() == dm.attachments.len()
+            for a in dm.attachments.iter().filter(|a| is_file(a)) {
+                let file = crate::files::FileRef::new(a);
+                // Keep what was already downloaded when the chat is read again.
+                let old = previous_files.iter().find(|f| f.pointer.digest == a.digest);
+                files.push(old.cloned().unwrap_or(file));
+            }
+            attachment_only = !dm.attachments.is_empty() && photos.len() + files.len() == dm.attachments.len()
                 && dm.body.as_deref().unwrap_or_default().trim().is_empty();
         }
         let (status, status_note) = if outgoing {
@@ -1030,7 +1065,7 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
         } else {
             Default::default()
         };
-        out.push(Message { photos, attachment_only, editable, edited: revision.is_some(), time_ms, outgoing, status, status_note, sender, text, reactions, mine, author, quote, link });
+        out.push(Message { photos, files, attachment_only, editable, edited: revision.is_some(), time_ms, outgoing, status, status_note, sender, text, reactions, mine, author, quote, link });
     }
     let key = key.to_owned();
     ui.update(|s| {
@@ -1054,6 +1089,14 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             }
         });
     }
+}
+
+/// Anything to save: not a photo (shown in the chat) or the rest of a long message's text.
+fn is_file(a: &presage::libsignal_service::proto::AttachmentPointer) -> bool {
+    !matches!(
+        a.content_type.as_deref(),
+        Some("image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "text/x-signal-plain")
+    )
 }
 
 fn is_photo(a: &presage::libsignal_service::proto::AttachmentPointer) -> bool {
@@ -1274,6 +1317,11 @@ fn data_text(dm: &DataMessage) -> Option<String> {
     }
     if let Some(body) = dm.body.as_deref().filter(|b| !b.trim().is_empty()) {
         return Some(body.to_owned());
+    }
+    if let [a] = dm.attachments.as_slice() {
+        if is_file(a) && a.file_name.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            return Some(format!("📎 {}", crate::files::name_of(a)));
+        }
     }
     if !dm.attachments.is_empty() {
         return Some(if dm.attachments.len() == 1 { "[Attachment]".into() } else { format!("[{} attachments]", dm.attachments.len()) });

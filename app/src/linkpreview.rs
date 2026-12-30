@@ -3,6 +3,7 @@
 //!
 //! A page is only fetched for a link the person writes, sends, or asks to preview: a link
 //! someone else sent isn't opened by itself (that would tell its owner the message was read).
+//! Claude's own pages are the exception: only Anthropic sees those requests.
 //! Only http(s) addresses on the internet are fetched (never this computer or the local
 //! network), without cookies, with time and size limits.
 
@@ -122,6 +123,26 @@ impl Previews {
         };
         self.inner.map.lock().unwrap().insert(url, entry);
         self.inner.ctx.request_repaint();
+    }
+}
+
+/// Whether a link someone else sent is previewed without being asked: Claude's pages only.
+pub fn loads_by_itself(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    u.scheme() == "https"
+        && u.host_str().is_some_and(|h| {
+            ["claude.ai", "claude.site"].iter().any(|site| h == *site || h.strip_suffix(site).is_some_and(|s| s.ends_with('.')))
+        })
+        && allowed(url)
+}
+
+#[test]
+fn only_claude_links_load_by_themselves() {
+    for url in ["https://claude.ai/public/artifacts/abc", "https://claude.ai/share/x", "https://abc.claude.site/y"] {
+        assert!(loads_by_itself(url), "{url}");
+    }
+    for url in ["http://claude.ai/share/x", "https://notclaude.ai/x", "https://claude.ai.evil.com/x", "https://claude.ai@evil.com/x", "https://example.com/claude.ai"] {
+        assert!(!loads_by_itself(url), "{url}");
     }
 }
 

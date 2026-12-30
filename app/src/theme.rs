@@ -227,6 +227,8 @@ fn spacing(ctx: &egui::Context) {
         s.spacing.interact_size.y = 28.0;
         s.spacing.menu_margin = egui::Margin::same(6);
         s.spacing.window_margin = egui::Margin::same(10);
+        // The scroll bar gets its own strip instead of lying over what it scrolls.
+        s.spacing.scroll.floating_allocated_width = s.spacing.scroll.bar_width + 2.0;
     });
 }
 
@@ -281,6 +283,14 @@ pub fn save(choice: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_bars_have_their_own_room() {
+        let ctx = egui::Context::default();
+        apply(&ctx, SYSTEM);
+        let scroll = ctx.global_style().spacing.scroll;
+        assert!(scroll.allocated_width() >= scroll.bar_width);
+    }
 
     #[test]
     fn theme_names_and_system() {

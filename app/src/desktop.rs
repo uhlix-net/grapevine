@@ -121,6 +121,10 @@ struct Shared {
     /// The conversations the page lists.
     google_chats: Vec<GoogleChat>,
     edited_chats: std::collections::HashSet<String>,
+    /// Messages is active on another computer (the page offers "Use here").
+    elsewhere: bool,
+    /// The open Messages chat got a message (it's marked read at once, so no unread count shows it).
+    new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
     /// The page is listing archived chats, so its list is not the inbox.
@@ -160,6 +164,8 @@ const LIST_READY_WAIT: Duration = Duration::from_secs(4);
 enum RowAction {
     /// Run this entry of the conversation's own menu on the Google Messages page.
     Google(&'static str),
+    /// Show the chat in Google Messages' own page.
+    GooglePage,
     SignalDelete,
     SignalArchive(bool),
     SignalMute(bool),
@@ -227,12 +233,21 @@ struct DeskApp {
     unread: u32,
     window_title: String,
     was_focused: bool,
+    /// When "Use here" was last pressed.
+    use_here_asked: Option<Instant>,
+    /// A message arrived while the window was away, and whether the taskbar is blinking for it.
+    new_while_away: bool,
+    blinking: bool,
+    /// The newest incoming message of each chat already reported as read.
+    read_told: std::collections::HashMap<String, u64>,
     signal: SignalHandle,
     signal_incoming: u64,
     view: View,
     filter: String,
     chat_filter: ChatFilter,
     compact: bool,
+    /// How large the interface is drawn, in percent.
+    ui_scale: u16,
     compose: String,
     image_draft: Option<ImageDraft>,
     photo_token: u64,
@@ -319,9 +334,10 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_elsewhere, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
             args;
         let sample_google = sample_google && sample_chats;
+        let sample_elsewhere = sample_elsewhere && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
         let fresh = !sample_chats && settings_tab.is_none() && start_url == crate::HOME_URL
             && if screenshot.is_some() { show_setup && !signal_link_check } else { protocols::first_run(&crate::app_folder()) };
@@ -348,6 +364,10 @@ impl DeskApp {
         // dark even when the resolved application palette is light.
         ctx.options_mut(|o| o.sync_window_theme = false);
         theme::apply(ctx, theme_choice);
+        // Settings > Display is the one place the size is chosen (not Ctrl with + and -).
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let ui_scale = scale_arg.unwrap_or_else(|| if screenshot.is_some() { 100 } else { theme::load_scale() });
+        theme::scale(ctx, ui_scale);
         let link_check = signal_link_check && screenshot.is_some() && !sample_chats;
         // Checks use a throwaway Signal folder (nothing is linked or sent there); the made-up
         // sample list doesn't start Signal at all.
@@ -383,6 +403,7 @@ impl DeskApp {
         let mut compose = String::new();
         if sample_chats {
             view = fill_samples(ctx, &shared, &signal, sample_google, &previews);
+            shared.lock().unwrap().elsewhere = sample_elsewhere;
             if show_photo {
                 let photo = crate::photo::Photo::new(b"sample-large");
                 photo.show(ctx, sample_picture([145, 195, 235], [250, 197, 135], [60, 105, 78]));
@@ -423,12 +444,17 @@ impl DeskApp {
             unread: 0,
             window_title: APP_NAME.to_owned(),
             was_focused: false,
+            use_here_asked: None,
+            new_while_away: false,
+            blinking: false,
+            read_told: Default::default(),
             signal,
             signal_incoming: 0,
             view,
             filter: String::new(),
             chat_filter: ChatFilter::All,
             compact: screenshot.is_none() && theme::compact(),
+            ui_scale,
             compose,
             image_draft: None,
             photo_token: 0,
@@ -518,6 +544,9 @@ impl DeskApp {
                     }
                 }
                 c_ipc.request_repaint();
+            } else if let Some(flag) = body.strip_prefix("elsewhere|") {
+                s_ipc.lock().unwrap().elsewhere = flag == "1";
+                c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("contacts|") {
                 if let Ok(mut s) = s_ipc.lock() {
                     s.contacts = newchat::parse_contacts(rest);
@@ -550,6 +579,9 @@ impl DeskApp {
                     if let Ok(mut s) = s_ipc.lock() {
                         if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_edit(prev, &conv)) {
                             s.edited_chats.insert(conv.id.clone());
+                        }
+                        if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_new_incoming(prev, &conv)) {
+                            s.new_in_open = true;
                         }
                         crate::photo::google(&c_ipc, &mut conv, s.google_conv.as_ref().map(|(c, _)| c));
                         s.google_conv = Some((conv, Instant::now()));
@@ -1010,14 +1042,16 @@ impl DeskApp {
         }
     }
 
-    fn theme_picker(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Theme").weak());
+    /// Settings > Display: the theme, the interface size and the spacing.
+    fn display_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        egui::Grid::new("display-settings").num_columns(2).spacing(egui::vec2(18.0, 12.0)).show(ui, |ui| {
+            ui.label("Theme");
             let mut choice = self.theme;
             egui::ComboBox::from_id_salt("theme-picker")
                 .selected_text(theme::THEMES[self.theme].name)
-                .width(ui.available_width().min(170.0))
+                .width(220.0)
+                .height(360.0)
                 .show_ui(ui, |ui| {
                     let system_dark = ui.ctx().theme() == egui::Theme::Dark;
                     for (i, t) in theme::THEMES.iter().enumerate() {
@@ -1042,11 +1076,33 @@ impl DeskApp {
             if choice != self.theme {
                 self.set_theme(ui.ctx(), choice);
             }
-            if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
-                theme::save_compact(self.compact);
+            ui.end_row();
+
+            ui.label("UI scaling");
+            let mut percent = self.ui_scale;
+            egui::ComboBox::from_id_salt("scale-picker")
+                .selected_text(format!("{percent}%"))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for p in theme::SCALES {
+                        ui.selectable_value(&mut percent, p, format!("{p}%"));
+                    }
+                });
+            if percent != self.ui_scale {
+                self.ui_scale = percent;
+                theme::scale(ui.ctx(), percent);
+                if self.screenshot.is_none() {
+                    theme::save_scale(percent);
+                }
             }
+            ui.end_row();
         });
-        ui.add_space(6.0);
+        ui.add_space(12.0);
+        if ui.checkbox(&mut self.compact, "Compact spacing").changed() && self.screenshot.is_none() {
+            theme::save_compact(self.compact);
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Google Messages' own page has its own zoom buttons.").size(12.0).weak());
     }
 
     /// Ask the Google Messages page to be light or dark to match (it follows this when its
@@ -1085,6 +1141,10 @@ impl DeskApp {
     fn row_action(&mut self, row: &Row, action: RowAction) {
         let key = row.key.clone();
         match action {
+            RowAction::GooglePage => {
+                self.open_row(row);
+                self.show_web();
+            }
             RowAction::Google(act) => {
                 if act == "read" {
                     let mut s = self.shared.lock().unwrap();
@@ -1341,6 +1401,48 @@ impl DeskApp {
         });
     }
 
+    fn messages_elsewhere(&self) -> bool {
+        self.is_on(Source::Messages) && self.shared.lock().unwrap().elsewhere
+    }
+
+    fn use_messages_here(&self) {
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script("window.__smsDeskUseHere&&window.__smsDeskUseHere()");
+        }
+    }
+
+    /// Says why Messages chats aren't updating, with a button to move them to this computer.
+    fn elsewhere_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        if !self.messages_elsewhere() {
+            self.use_here_asked = None;
+            return;
+        }
+        egui::Frame::new()
+            .fill(theme::selected_row(pal))
+            .stroke(egui::Stroke::new(1.0, pal.accent))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Google Messages is active on another computer, so its chats here aren't updating.").size(12.5));
+                if primary_button(ui, pal, true, "Use here").clicked() {
+                    self.use_messages_here();
+                    self.use_here_asked = Some(Instant::now());
+                }
+            });
+        ui.add_space(6.0);
+        // If Google ignores the app's click, show its page so the person can press the button.
+        if let Some(asked) = self.use_here_asked {
+            let wait = Duration::from_secs(4);
+            if asked.elapsed() >= wait {
+                self.use_here_asked = None;
+                self.show_web();
+            } else {
+                ui.ctx().request_repaint_after(wait - asked.elapsed());
+            }
+        }
+    }
+
     fn chat_list(&mut self, ui: &mut egui::Ui) {
         let rows = self.rows();
         let messages_connected = self.messages_connected();
@@ -1352,25 +1454,30 @@ impl DeskApp {
         };
 
         let pal = self.palette(ui.ctx());
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(5.0);
-            draw_logo(ui, 28.0);
-            ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let any = protocols::ALL.iter().any(|p| self.is_on(p.source));
-                if any && primary_button(ui, pal, true, "+  New chat").on_hover_text("Start a new chat").clicked() {
-                    self.open_picker();
-                }
+        // As tall as a chat's header, so the line under it carries straight across.
+        let (top, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(5.0);
+                draw_logo(ui, 28.0);
+                ui.label(egui::RichText::new("Grapevine").family(bold()).size(20.0).color(ui.visuals().strong_text_color()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let any = protocols::ALL.iter().any(|p| self.is_on(p.source));
+                    if any && primary_button(ui, pal, true, "+  New chat").on_hover_text("Start a new chat").clicked() {
+                        self.open_picker();
+                    }
+                });
             });
         });
-        ui.add_space(12.0);
-        ui.separator();
+        // As wide as the search box below it.
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter().hline(top.x_range(), top.max.y, line);
         ui.add_space(8.0);
         search_field(ui, &mut self.filter);
         ui.add_space(4.0);
         self.chat_filters(ui, pal);
         ui.add_space(6.0);
+        self.elsewhere_banner(ui, pal);
 
         // Asking before a Signal chat is deleted.
         if let Some((key, name)) = self.confirm_delete.clone() {
@@ -1527,7 +1634,7 @@ impl DeskApp {
             Some(n) if n.chars().count() > (rect.width() / 6.5) as usize => 34.0,
             Some(_) => 18.0,
         };
-        let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 64.0));
+        let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_HEIGHT));
         let typed_lines = self.compose.split('\n').map(|l| 1 + l.chars().count() / 70).sum::<usize>().clamp(1, 5);
         let compose_h = 78.0
             + (typed_lines as f32 - 1.0) * 19.0
@@ -1831,11 +1938,11 @@ impl DeskApp {
             (true, false) => "Signal group · not connected",
             (false, false) => "Signal · not connected",
         };
-        chat_header(ui, header, pal, &name, group, Source::Signal, what, None);
+        chat_header(ui, header, pal, &name, group, Source::Signal, what);
 
         // Messages, newest at the bottom.
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
-            egui::ScrollArea::vertical()
+            let chat = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .id_salt(("signal-messages", key))
@@ -1913,6 +2020,7 @@ impl DeskApp {
                         if !time.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
                 });
+            keep_bottom(ui, &chat);
         });
         let hint_text = if ready { "Write a Signal message" } else { "Signal isn't connected" };
         if let Some(text) = self.composer(ui, compose, pal, ready, hint_text, notice.as_deref()) {
@@ -1973,11 +2081,12 @@ impl DeskApp {
         let notice = self.google_notice.clone();
         let (header, body, compose) = self.chat_areas(rect, notice.as_deref());
         let what = if group { "Google Messages group · SMS/RCS" } else { "Google Messages · SMS/RCS" };
-        let mut open_page = chat_header(ui, header, pal, &name, group, Source::Messages, what, Some("Open in Google's page"));
+        chat_header(ui, header, pal, &name, group, Source::Messages, what);
+        let mut open_page = false;
         let previews = self.previews.clone();
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(22.0, 8.0))), |ui| {
-            egui::ScrollArea::vertical()
+            let chat = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .id_salt(("google-messages", id))
@@ -1995,7 +2104,7 @@ impl DeskApp {
                         ui.ctx().request_repaint_after(timeout - elapsed);
                     }
                     let waiting = if elapsed >= timeout {
-                        "This chat couldn't be read here. Use \"Open in Google's page\" above to see it."
+                        "This chat couldn't be read here. Choose \"Open in Google's page\" from the ⋮ menu beside its name in the list."
                     } else {
                         "Loading…"
                     };
@@ -2089,22 +2198,6 @@ impl DeskApp {
                             });
                             self.focus_compose = true;
                         }
-                        if !it.media.is_empty() {
-                            // Keep access to the original and to unsupported files.
-                            let layout = if it.outgoing {
-                                egui::Layout::right_to_left(egui::Align::Min)
-                            } else {
-                                egui::Layout::left_to_right(egui::Align::Min)
-                            };
-                            ui.with_layout(layout, |ui| {
-                                ui.add_space(8.0);
-                                let b = egui::Button::new(egui::RichText::new("View in Google's page").size(11.5).color(pal.accent))
-                                    .frame(false);
-                                if ui.add(b).clicked() {
-                                    open_page = true;
-                                }
-                            });
-                        }
                         if !stamp.is_empty() { ui.add_space(if self.compact { 3.0 } else { 8.0 }); }
                     }
                     if let Some((text, _)) = &self.google_sending {
@@ -2112,6 +2205,7 @@ impl DeskApp {
                         bubble(ui, &m, pal, "Sending…", None, false, false, &previews);
                     }
                 });
+            keep_bottom(ui, &chat);
         });
 
         let hint_text = if !connected {
@@ -2265,9 +2359,10 @@ impl DeskApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let width = (ui.available_width() - 8.0) / 3.0;
+                    let width = (ui.available_width() - 12.0) / 4.0;
                     for (target, label) in [
                         (SettingsTab::MessagingApps, "Messaging Apps"),
+                        (SettingsTab::Display, "Display"),
                         (SettingsTab::Updates, "Updates"),
                         (SettingsTab::About, "About"),
                     ] {
@@ -2312,8 +2407,11 @@ impl DeskApp {
                             self.updates_panel(ui, pal);
                             return;
                         }
-                        self.theme_picker(ui);
-                        ui.add_space(4.0);
+                        if tab == SettingsTab::Display {
+                            self.display_panel(ui);
+                            return;
+                        }
+                        ui.add_space(6.0);
                         for p in protocols::ALL {
                             let mut on = self.is_on(p.source);
                             let (color, status) = self.status(p.source, blue);
@@ -2685,28 +2783,68 @@ impl DeskApp {
                 }
             }
         }
+        // Coming to the front brings Messages to this computer.
+        if focused && !self.was_focused && self.messages_elsewhere() {
+            self.use_messages_here();
+        }
         self.was_focused = focused;
+        // A Signal chat that's on screen is read: the account's other devices are told.
+        if focused && self.screenshot.is_none() {
+            if let View::SignalChat(key) = &self.view {
+                let newest = {
+                    let s = self.signal.lock();
+                    (s.link == Link::Ready && s.open.as_ref() == Some(key))
+                        .then(|| s.messages.iter().filter(|m| !m.outgoing).map(|m| m.time_ms).max())
+                        .flatten()
+                };
+                if let Some(up_to) = newest.filter(|t| *t > self.read_told.get(key).copied().unwrap_or(0)) {
+                    self.read_told.insert(key.clone(), up_to);
+                    self.signal.send(Command::MarkRead { key: key.clone(), up_to });
+                }
+            }
+        }
 
-        // Only services that are on count towards the title and the taskbar flash.
-        let page_title = self.shared.lock().unwrap().page_title.clone();
+    }
+
+    /// Keeps the title's unread count, and blinks the taskbar while something is unread and the
+    /// window isn't in front. Runs while the window is minimized too.
+    fn attention(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (page_title, listed, elsewhere, new_in_open) = {
+            let mut s = self.shared.lock().unwrap();
+            let listed = s.google_chats.iter().filter(|c| c.unread).count() as u32;
+            (s.page_title.clone(), listed, s.elsewhere, std::mem::take(&mut s.new_in_open))
+        };
+        // Only services that are on count.
         let (sig_unread, incoming): (u32, u64) = if self.is_on(Source::Signal) {
             let s = self.signal.lock();
             (s.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum(), s.incoming)
         } else {
             (0, 0)
         };
-        let google_unread = if self.is_on(Source::Messages) { parse_unread(&page_title) } else { 0 };
+        // While another computer has Messages, this one's list is old: it may be read by now.
+        let google_on = self.is_on(Source::Messages) && !elsewhere;
+        let google_unread = if google_on { parse_unread(&page_title).max(listed) } else { 0 };
         let unread = google_unread + sig_unread;
-        // A restarted Signal counts from zero again.
-        if incoming < self.signal_incoming {
-            self.signal_incoming = incoming;
+        let front = in_front(ctx, frame);
+        // A restarted Signal counts from zero again. A message in the open chat isn't counted
+        // unread, but still blinks if the window is away.
+        let arrived = incoming > self.signal_incoming || (google_on && new_in_open);
+        if front {
+            self.new_while_away = false;
+        } else if arrived {
+            self.new_while_away = true;
         }
-        let new_signal = incoming > self.signal_incoming;
-        self.signal_incoming = incoming;
-        if (google_unread > self.unread || new_signal) && !focused && self.screenshot.is_none() {
+        // The Dock can't be told to stop bouncing, so macOS gets one bounce for each arrival.
+        if cfg!(target_os = "macos") && !front && self.screenshot.is_none() && (arrived || google_unread > self.unread) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
+        self.signal_incoming = incoming;
         self.unread = google_unread;
+        let blink = !front && (unread > 0 || self.new_while_away) && self.screenshot.is_none();
+        if blink != self.blinking {
+            self.blinking = blink;
+            set_blink(ctx, frame, blink);
+        }
         let title = if unread > 0 { format!("({unread}) {APP_NAME}") } else { APP_NAME.to_owned() };
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -2765,6 +2903,10 @@ impl DeskApp {
 }
 
 impl eframe::App for DeskApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.attention(ctx, frame);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "linux")]
@@ -2911,7 +3053,11 @@ impl eframe::App for DeskApp {
             .resizable(true)
             .show_separator_line(false)
             .default_size(326.0)
-            .size_range(302.0..=540.0_f32.min(ui.available_width() * 0.45))
+            // A large UI scale leaves less room than the list's usual smallest width.
+            .size_range({
+                let widest = 540.0_f32.min(ui.available_width() * 0.45);
+                302.0_f32.min(widest)..=widest
+            })
             .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ui, |ui| {
                 if matches!(self.setup, Some(Setup::Checking | Setup::Choose)) {
@@ -3095,6 +3241,55 @@ impl eframe::App for DeskApp {
     }
 }
 
+/// Whether this window is the one being used.
+#[cfg(windows)]
+fn in_front(_ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+    let Some(hwnd) = window_of(frame) else { return true };
+    let front = unsafe { GetForegroundWindow() };
+    !front.is_null() && unsafe { GetAncestor(front, GA_ROOT) } == hwnd
+}
+
+#[cfg(not(windows))]
+fn in_front(ctx: &egui::Context, _frame: &eframe::Frame) -> bool {
+    ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+}
+
+#[cfg(windows)]
+fn window_of(frame: &eframe::Frame) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// The taskbar button blinks until told to stop, or until the window comes to the front.
+#[cfg(windows)]
+fn set_blink(_ctx: &egui::Context, frame: &eframe::Frame, on: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    let Some(hwnd) = window_of(frame) else { return };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: if on { FLASHW_TRAY | FLASHW_TIMERNOFG } else { FLASHW_STOP },
+        uCount: if on { u32::MAX } else { 0 },
+        dwTimeout: 0,
+    };
+    unsafe { FlashWindowEx(&info) };
+}
+
+/// macOS bounces once per message instead (see `attention`).
+#[cfg(target_os = "macos")]
+fn set_blink(_ctx: &egui::Context, _frame: &eframe::Frame, _on: bool) {}
+
+/// The taskbar entry is marked urgent.
+#[cfg(target_os = "linux")]
+fn set_blink(ctx: &egui::Context, _frame: &eframe::Frame, on: bool) {
+    let kind = if on { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Reset };
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+}
+
 fn row_menu_id(row: &Row) -> egui::Id {
     let tag = if row.source == Source::Messages { "m" } else { "s" };
     egui::Id::unique(("row-menu", tag, row.key.as_str()))
@@ -3135,6 +3330,8 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
             } else {
                 item(ui, "Mark as unread", RowAction::Google("unread"));
             }
+            ui.separator();
+            item(ui, "Open in Google's page", RowAction::GooglePage);
         }
         Source::Signal => {
             item(ui, "Delete", RowAction::SignalDelete);
@@ -3146,7 +3343,7 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
                 item(ui, "Mark as unread", RowAction::SignalUnread(true));
             }
             ui.separator();
-            ui.label(egui::RichText::new("Signal changes apply on this computer only").small().weak());
+            ui.label(egui::RichText::new("Signal delete, archive and mute stay on this computer").small().weak());
         }
     }
     act
@@ -3292,6 +3489,9 @@ fn draw_badge(p: &egui::Painter, c: Pos2, r: f32, source: Source) {
 /// A chat screen's header: the chat's picture with the service's badge, its name, a line
 /// saying what it is, and optionally a button on the right. Returns whether it was clicked.
 #[allow(clippy::too_many_arguments)]
+/// The height of a chat's header, and of the list's top beside it.
+const HEADER_HEIGHT: f32 = 64.0;
+
 fn chat_header(
     ui: &mut egui::Ui,
     header: Rect,
@@ -3300,10 +3500,8 @@ fn chat_header(
     group: bool,
     source: Source,
     what: &str,
-    button: Option<&str>,
-) -> bool {
+) {
     ui.painter().rect_filled(header, 0.0, pal.list);
-    let mut clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(egui::vec2(24.0, 0.0))), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
@@ -3312,8 +3510,7 @@ fn chat_header(
             let bc = r.center() + egui::vec2(14.0, 14.0);
             ui.painter().circle_filled(bc, 8.5, pal.list);
             draw_badge(ui.painter(), bc, 6.5, source);
-            let reserve = if button.is_some() { 175.0 } else { 0.0 };
-            let width = (ui.available_width() - reserve).max(64.0);
+            let width = ui.available_width().max(64.0);
             let (text, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
             for (label, font, color, y) in [
                 (name, FontId::new(16.0, bold()), ui.visuals().strong_text_color(), 0.0),
@@ -3322,17 +3519,10 @@ fn chat_header(
                 let galley = one_line(ui.painter(), label, font, color, width);
                 ui.painter().galley(text.min + egui::vec2(0.0, y), galley, color);
             }
-            if let Some(label) = button {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(egui::RichText::new(label).size(12.5)).corner_radius(14).min_size(egui::vec2(0.0, 28.0));
-                    clicked = ui.add(b).on_hover_text("Show this chat in Google Messages' own page (pictures, files, settings)").clicked();
-                });
-            }
         });
     });
     let line = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter().hline(header.x_range(), header.max.y, line);
-    clicked
 }
 
 /// A small "reply" arrow: up from the bottom right, then curving left to an arrowhead.
@@ -3637,6 +3827,23 @@ fn culled<R>(ui: &mut egui::Ui, key: egui::Id, draw: impl FnOnce(&mut egui::Ui) 
     inner.inner
 }
 
+/// egui moves a list that is held at its bottom only after laying it out, so a frame in which
+/// the content changed height (a picture or preview arriving) is painted at the old place,
+/// showing earlier messages for a moment. Such a frame is laid out again instead.
+fn keep_bottom<R>(ui: &egui::Ui, list: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let id = list.id.with("content-height");
+    let height = list.content_size.y;
+    let before = ui.data_mut(|d| {
+        let before = d.get_temp::<f32>(id);
+        d.insert_temp(id, height);
+        before
+    });
+    let at_bottom = list.state.unclamped_offset().y >= height - list.inner_rect.height() - 1.0;
+    if at_bottom && before.is_some_and(|b| (b - height).abs() > 0.5) {
+        ui.ctx().request_discard("chat changed height");
+    }
+}
+
 /// Where a bubble leaves the picture that was clicked.
 fn open_photo_id() -> egui::Id {
     egui::Id::unique("open-photo")
@@ -3667,7 +3874,7 @@ fn bubble(
     } else if pal.dark {
         (pal.received, ui.visuals().text_color())
     } else {
-        (pal.received, Color32::from_rgb(32, 33, 36))
+        (pal.received, pal.ink)
     };
     // A message of only a few emoji is shown big, as Signal does.
     let jumbo = m.text.chars().count() <= 12
@@ -4738,4 +4945,40 @@ pub fn run(args: Args) -> i32 {
         }),
     );
     if result.is_ok() { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::keep_bottom;
+    use eframe::egui;
+
+    /// One frame of a chat held at its bottom: how far the last message ends from the bottom.
+    fn frame(ctx: &egui::Context, older: f32) -> f32 {
+        let mut gap = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut last = 0.0;
+            let list = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.allocate_space(egui::vec2(100.0, older));
+                last = ui.allocate_space(egui::vec2(100.0, 40.0)).1.max.y;
+            });
+            keep_bottom(ui, &list);
+            gap = (last - list.inner_rect.max.y).abs();
+        });
+        output.textures_delta.clear();
+        gap
+    }
+
+    #[test]
+    fn a_picture_arriving_above_does_not_move_the_newest_message() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, 600.0);
+        }
+        assert!(frame(&ctx, 600.0) < 1.0);
+        assert!(frame(&ctx, 850.0) < 1.0, "painted at the old place");
+    }
 }

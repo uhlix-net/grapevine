@@ -1,5 +1,5 @@
 //! In-memory thumbnails. Dropping a conversation releases its textures.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use eframe::egui;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -38,8 +38,30 @@ impl Photo {
 
     pub fn show(&self, ctx: &egui::Context, image: egui::ColorImage) {
         self.texture.get_or_init(|| ctx.load_texture("chat-photo", image, egui::TextureOptions::LINEAR));
+        remember(self);
         ctx.request_repaint();
     }
+}
+
+/// Pictures already loaded, so a chat opened again has them at once: without them it is first
+/// laid out short and then grows under the reader as each one arrives.
+static RECENT: Mutex<Vec<Photo>> = Mutex::new(Vec::new());
+const RECENT_PICTURES: usize = 64;
+const RECENT_BYTES: usize = 64 << 20;
+
+fn remember(photo: &Photo) {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|p| p.key != photo.key);
+    recent.push(photo.clone());
+    let size = |p: &Photo| p.original.get().map_or(0, |b| b.len());
+    while recent.len() > RECENT_PICTURES || recent.len() > 1 && recent.iter().map(size).sum::<usize>() > RECENT_BYTES {
+        recent.remove(0);
+    }
+}
+
+/// A picture loaded earlier.
+pub fn recent(key: &[u8]) -> Option<Photo> {
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.key.as_ref() == key).cloned()
 }
 
 /// A chat thumbnail.
@@ -126,6 +148,8 @@ pub fn google(ctx: &egui::Context, conv: &mut crate::combined::GoogleConv, old: 
     for photo in conv.items.iter_mut().rev().flat_map(|m| &mut m.photos) {
         if let Some(prev) = old.into_iter().flat_map(|c| &c.items).flat_map(|m| &m.photos).find(|p| p.key == photo.key) {
             *photo = prev.clone();
+        } else if let Some(loaded) = recent(&photo.key) {
+            *photo = loaded;
         } else {
             pending.push(photo.clone());
         }
@@ -145,6 +169,15 @@ pub fn google(ctx: &egui::Context, conv: &mut crate::combined::GoogleConv, old: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loaded_picture_is_kept_for_the_next_opening() {
+        let ctx = egui::Context::default();
+        let photo = Photo::new(b"kept-picture");
+        assert!(recent(b"kept-picture").is_none());
+        photo.show(&ctx, egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]));
+        assert!(recent(b"kept-picture").is_some_and(|p| p.texture().is_some()));
+    }
 
     #[test]
     fn full_view_keeps_size_and_only_shrinks_oversized() {

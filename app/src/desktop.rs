@@ -2968,7 +2968,11 @@ impl eframe::App for DeskApp {
             .resizable(true)
             .show_separator_line(false)
             .default_size(326.0)
-            .size_range(302.0..=540.0_f32.min(ui.available_width() * 0.45))
+            // A large UI scale leaves less room than the list's usual smallest width.
+            .size_range({
+                let widest = 540.0_f32.min(ui.available_width() * 0.45);
+                302.0_f32.min(widest)..=widest
+            })
             .frame(egui::Frame::new().fill(list_fill).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ui, |ui| {
                 if matches!(self.setup, Some(Setup::Checking | Setup::Choose)) {
@@ -3203,7 +3207,7 @@ fn row_menu(ui: &mut egui::Ui, row: &Row) -> Option<RowAction> {
                 item(ui, "Mark as unread", RowAction::SignalUnread(true));
             }
             ui.separator();
-            ui.label(egui::RichText::new("Signal changes apply on this computer only").small().weak());
+            ui.label(egui::RichText::new("Signal delete, archive and mute stay on this computer").small().weak());
         }
     }
     act

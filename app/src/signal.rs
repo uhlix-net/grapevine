@@ -584,7 +584,7 @@ async fn run(manager: Mgr, ui: &Ui, rx: &mut mpsc::UnboundedReceiver<Command>, d
                             // Read on another of this account's devices: not unread here either.
                             if let ContentBody::SynchronizeMessage(sync) = &content.body {
                                 if content.metadata.sender.raw_uuid() == me && !sync.read.is_empty() {
-                                    if apply_reads(&manager, &sync.read, &me, &mut saved).await {
+                                    if apply_reads(manager.store(), &sync.read, &me, &mut saved).await {
                                         saved.save();
                                         dirty.set(true);
                                     }
@@ -697,11 +697,17 @@ async fn handle(
             *open = key.clone();
             match key {
                 Some(key) => {
-                    if saved.unread.remove(&key).is_some() {
+                    let was_unread = saved.unread.remove(&key).is_some();
+                    if was_unread {
                         saved.save();
                     }
                     ui.update(|s| s.notice = None);
                     load_messages(manager, &key, me, names, ui).await;
+                    // An edit of an older message can be what was unread: tell the others again.
+                    if was_unread {
+                        saved.told.remove(&key);
+                        tell_read(sender, &key, u64::MAX, me, saved).await;
+                    }
                 }
                 None => ui.update(|s| {
                     s.open = None;
@@ -751,9 +757,6 @@ async fn handle(
         Command::Edit { key, target_ms, text } => {
             match send_edit(sender, &key, target_ms, text, me).await {
                 Ok(()) => {
-                    let n = saved.unread.entry(key.clone()).or_default();
-                    *n = (*n).max(1);
-                    saved.save();
                     if open.as_deref() == Some(key.as_str()) {
                         load_messages(manager, &key, me, names, ui).await;
                     }
@@ -853,19 +856,19 @@ async fn handle(
 }
 
 /// Another device read these: each of those chats has at most the newer messages unread.
-async fn apply_reads(manager: &Mgr, reads: &[ReadMark], me: &uuid_type::Uuid, saved: &mut Saved) -> bool {
+async fn apply_reads(store: &SqliteStore, reads: &[ReadMark], me: &uuid_type::Uuid, saved: &mut Saved) -> bool {
     let mut newest: HashMap<String, (Thread, u64)> = HashMap::new();
     for read in reads {
         let (Some(sender), Some(ts)) = (read.parse_sender_aci(), read.timestamp) else { continue };
         let sender = ServiceId::Aci(sender);
-        let Ok(Some(thread)) = manager.store().thread_for_sender_and_timestamp(&sender, ts).await else { continue };
+        let Ok(Some(thread)) = store.thread_for_sender_and_timestamp(&sender, ts).await else { continue };
         let entry = newest.entry(key_of(&thread)).or_insert((thread, ts));
         entry.1 = entry.1.max(ts);
     }
     let mut changed = false;
     for (key, (thread, ts)) in newest {
         if !saved.unread.contains_key(&key) { continue; }
-        let Ok(later) = manager.store().messages(&thread, MessagesQueryParams::from(ts + 1..)).await else { continue };
+        let Ok(later) = store.messages(&thread, MessagesQueryParams::from(ts + 1..)).await else { continue };
         let left = later
             .flatten()
             .filter(|c| edit_of(c).is_none() && text_of(c, me).is_some_and(|(_, mine)| !mine))
@@ -884,7 +887,7 @@ async fn tell_read(manager: &mut Mgr, key: &str, up_to: u64, me: &uuid_type::Uui
     let Ok(found) = manager.store().messages(&thread, params).await else { return };
     let mut read: Vec<ReadMark> = found
         .flatten()
-        .filter(|c| c.timestamp() <= up_to && edit_of(c).is_none() && text_of(c, me).is_some_and(|(_, mine)| !mine))
+        .filter(|c| c.timestamp() <= up_to && text_of(c, me).is_some_and(|(_, mine)| !mine))
         .map(|c| ReadMark {
             sender_aci: Some(c.metadata.sender.raw_uuid().to_string()),
             timestamp: Some(c.timestamp()),
@@ -1620,6 +1623,44 @@ mod tests {
         msg.attachments.clear();
         msg.reaction = Some(Default::default());
         assert!(!editable_text(&msg));
+    }
+
+    #[test]
+    fn a_read_on_another_device_clears_the_count() {
+        use presage::libsignal_service::content::Metadata;
+        let dir = std::env::temp_dir().join(format!("grapevine-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = dir.join("signal.db3");
+            let mut store = SqliteStore::open_with_passphrase(&db.to_string_lossy(), Some("test"), OnNewIdentity::Trust)
+                .await.unwrap();
+            let me = uuid_type::Uuid::from_u128(1);
+            let friend = uuid_type::Uuid::from_u128(2);
+            let id = ServiceId::Aci(Aci::from(friend));
+            let thread = Thread::Contact(id);
+            for ts in [1000u64, 2000] {
+                let at = chrono::DateTime::from_timestamp_millis(ts as i64).unwrap();
+                let content = Content {
+                    metadata: Metadata {
+                        sender: id, sender_device: 1u32.try_into().unwrap(), destination: ServiceId::Aci(Aci::from(me)),
+                        server_guid: None, client_timestamp: at, server_timestamp: at, needs_receipt: false,
+                        unidentified_sender: false, was_plaintext: false, pni_verified: None,
+                    },
+                    body: ContentBody::DataMessage(DataMessage { body: Some("hi".into()), timestamp: Some(ts), ..Default::default() }),
+                };
+                store.save_message(&thread, content).await.unwrap();
+            }
+            let mut saved = Saved::load(&dir);
+            let key = key_of(&thread);
+            saved.unread.insert(key.clone(), 2);
+            let read = |ts| ReadMark { sender_aci: Some(friend.to_string()), timestamp: Some(ts), ..Default::default() };
+            assert!(apply_reads(&store, &[read(1000)], &me, &mut saved).await);
+            assert_eq!(saved.unread.get(&key), Some(&1));
+            assert!(apply_reads(&store, &[read(2000)], &me, &mut saved).await);
+            assert_eq!(saved.unread.get(&key), None);
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

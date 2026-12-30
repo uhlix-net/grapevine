@@ -5,3 +5,5 @@ Copied from https://github.com/whisperfish/presage rev ce0802f902dfab4ab44111ede
 Grapevine's change: storage service sync records which contacts are in the phone's address book or have a nickname
 (`ContentsStore::set_in_address_book` / `address_book`, table `grapevine_address_book`). When updating presage, copy the
 new revision over these two crates and reapply that change.
+
+Also: `Manager::send_read_sync` (manager/registered.rs) tells the account's other devices what was read here.

@@ -169,7 +169,7 @@ fn safe_key(k: &str) -> bool {
 pub fn has_edit(old: &GoogleConv, new: &GoogleConv) -> bool {
     old.id == new.id && new.items.iter().any(|item| {
         !item.key.is_empty() && !item.text.is_empty() && old.items.iter().any(|prev|
-            prev.key == item.key && prev.outgoing == item.outgoing && !prev.text.is_empty() && prev.text != item.text)
+            !item.outgoing && prev.key == item.key && prev.outgoing == item.outgoing && !prev.text.is_empty() && prev.text != item.text)
     })
 }
 
@@ -400,13 +400,18 @@ mod tests {
     #[test]
     fn edit_requires_a_changed_message_in_the_same_chat() {
         let mut conv = GoogleConv { id: "chat".into(), found: true, items: vec![
-            GoogleItem { key: "msg".into(), outgoing: true, text: "before".into(), ..Default::default() }
+            GoogleItem { key: "msg".into(), outgoing: false, text: "before".into(), ..Default::default() }
         ] };
         let old = conv.clone();
         conv.items[0].time = "now".into();
         assert!(!has_edit(&old, &conv));
         conv.items[0].text = "after".into();
         assert!(has_edit(&old, &conv));
+        // Editing your own message never makes a chat unread.
+        let (mut mine, mut after) = (old.clone(), conv.clone());
+        mine.items[0].outgoing = true;
+        after.items[0].outgoing = true;
+        assert!(!has_edit(&mine, &after));
         conv.items[0].key = "new".into();
         assert!(!has_edit(&old, &conv));
         conv.items[0].key = "msg".into();

@@ -4752,7 +4752,7 @@ fn about_panel(ui: &mut egui::Ui, pal: &Palette, height: f32) {
         draw_logo(ui, 68.0);
         ui.add_space(8.0);
         ui.label(egui::RichText::new(APP_NAME).family(bold()).size(26.0).color(ui.visuals().strong_text_color()));
-        ui.label(egui::RichText::new(format!("Version {} (build {})", env!("CARGO_PKG_VERSION"), include_str!("build_number").trim())).size(14.0).color(pal.accent));
+        ui.label(egui::RichText::new(format!("Version {} build {}", env!("CARGO_PKG_VERSION"), include_str!("build_number").trim())).size(14.0).color(pal.accent));
         ui.add_space(12.0);
         let description = egui::RichText::new(
             "Read, search, and reply to Google Messages and Signal chats in one desktop window."

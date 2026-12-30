@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 Grapevine builder - 0.5.1-39
+- 0.5.1 release: in-app updates, message status marks, Display settings, unread sync and archived chats.
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.1~rc14-38
 - Clicking an archived Google chat asks to unarchive it, then opens it.
 

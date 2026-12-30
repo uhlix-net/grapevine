@@ -123,6 +123,8 @@ struct Shared {
     edited_chats: std::collections::HashSet<String>,
     /// Messages is active on another computer (the page offers "Use here").
     elsewhere: bool,
+    /// The open Messages chat got a message (it's marked read at once, so no unread count shows it).
+    new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
     /// The page is listing archived chats, so its list is not the inbox.
@@ -330,9 +332,10 @@ struct DeskApp {
 
 impl DeskApp {
     fn new(ctx: &egui::Context, args: Args) -> Self {
-        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
+        let Args { screenshot, start_url, sample_chats, signal_link_check, theme: theme_arg, ui_scale: scale_arg, sample_elsewhere, sample_google, show_photo, settings_tab, show_setup, show_new_chat, show_contacts } =
             args;
         let sample_google = sample_google && sample_chats;
+        let sample_elsewhere = sample_elsewhere && sample_chats;
         // Inspect the profile before a service creates files. Screenshot checks never change it.
         let fresh = !sample_chats && settings_tab.is_none() && start_url == crate::HOME_URL
             && if screenshot.is_some() { show_setup && !signal_link_check } else { protocols::first_run(&crate::app_folder()) };
@@ -398,6 +401,7 @@ impl DeskApp {
         let mut compose = String::new();
         if sample_chats {
             view = fill_samples(ctx, &shared, &signal, sample_google, &previews);
+            shared.lock().unwrap().elsewhere = sample_elsewhere;
             if show_photo {
                 let photo = crate::photo::Photo::new(b"sample-large");
                 photo.show(ctx, sample_picture([145, 195, 235], [250, 197, 135], [60, 105, 78]));
@@ -573,6 +577,9 @@ impl DeskApp {
                     if let Ok(mut s) = s_ipc.lock() {
                         if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_edit(prev, &conv)) {
                             s.edited_chats.insert(conv.id.clone());
+                        }
+                        if s.google_conv.as_ref().is_some_and(|(prev, _)| combined::has_new_incoming(prev, &conv)) {
+                            s.new_in_open = true;
                         }
                         crate::photo::google(&c_ipc, &mut conv, s.google_conv.as_ref().map(|(c, _)| c));
                         s.google_conv = Some((conv, Instant::now()));
@@ -2809,9 +2816,10 @@ impl DeskApp {
     /// Keeps the title's unread count, and blinks the taskbar while something is unread and the
     /// window isn't in front. Runs while the window is minimized too.
     fn attention(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let (page_title, listed) = {
-            let s = self.shared.lock().unwrap();
-            (s.page_title.clone(), s.google_chats.iter().filter(|c| c.unread).count() as u32)
+        let (page_title, listed, elsewhere, new_in_open) = {
+            let mut s = self.shared.lock().unwrap();
+            let listed = s.google_chats.iter().filter(|c| c.unread).count() as u32;
+            (s.page_title.clone(), listed, s.elsewhere, std::mem::take(&mut s.new_in_open))
         };
         // Only services that are on count.
         let (sig_unread, incoming): (u32, u64) = if self.is_on(Source::Signal) {
@@ -2820,15 +2828,22 @@ impl DeskApp {
         } else {
             (0, 0)
         };
-        let google_unread = if self.is_on(Source::Messages) { parse_unread(&page_title).max(listed) } else { 0 };
+        // While another computer has Messages, this one's list is old: it may be read by now.
+        let google_on = self.is_on(Source::Messages) && !elsewhere;
+        let google_unread = if google_on { parse_unread(&page_title).max(listed) } else { 0 };
         let unread = google_unread + sig_unread;
         let front = in_front(ctx, frame);
         // A restarted Signal counts from zero again. A message in the open chat isn't counted
         // unread, but still blinks if the window is away.
+        let arrived = incoming > self.signal_incoming || (google_on && new_in_open);
         if front {
             self.new_while_away = false;
-        } else if incoming > self.signal_incoming {
+        } else if arrived {
             self.new_while_away = true;
+        }
+        // The Dock can't be told to stop bouncing, so macOS gets one bounce for each arrival.
+        if cfg!(target_os = "macos") && !front && self.screenshot.is_none() && (arrived || google_unread > self.unread) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
         self.signal_incoming = incoming;
         self.unread = google_unread;
@@ -3271,8 +3286,12 @@ fn set_blink(_ctx: &egui::Context, frame: &eframe::Frame, on: bool) {
     unsafe { FlashWindowEx(&info) };
 }
 
-/// The Dock icon bounces (macOS) or the taskbar entry is marked urgent (Linux).
-#[cfg(not(windows))]
+/// macOS bounces once per message instead (see `attention`).
+#[cfg(target_os = "macos")]
+fn set_blink(_ctx: &egui::Context, _frame: &eframe::Frame, _on: bool) {}
+
+/// The taskbar entry is marked urgent.
+#[cfg(target_os = "linux")]
 fn set_blink(ctx: &egui::Context, _frame: &eframe::Frame, on: bool) {
     let kind = if on { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Reset };
     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));

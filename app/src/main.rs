@@ -1010,6 +1010,8 @@ pub struct Args {
     /// `--sample-google` (with `--sample-chats`): open a made-up Google Messages chat in the
     /// app's own chat screen.
     pub sample_google: bool,
+    /// `--sample-elsewhere` (with `--sample-chats`): Messages is active on another computer.
+    pub sample_elsewhere: bool,
     /// `--show-photo` (with `--sample-chats`): open the sample picture large.
     pub show_photo: bool,
     /// `--show-new-chat` / `--show-contacts` (with `--sample-chats`): the New chat picker.
@@ -1154,6 +1156,7 @@ fn main() {
         theme: arg_after(&args, "--theme"),
         ui_scale: arg_after(&args, "--ui-scale").and_then(|s| s.parse().ok()),
         sample_google: args.iter().any(|a| a == "--sample-google"),
+        sample_elsewhere: args.iter().any(|a| a == "--sample-elsewhere"),
         show_photo: args.iter().any(|a| a == "--show-photo"),
         show_new_chat: args.iter().any(|a| a == "--show-new-chat"),
         show_contacts: args.iter().any(|a| a == "--show-contacts"),

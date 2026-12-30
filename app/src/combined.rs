@@ -173,6 +173,17 @@ pub fn has_edit(old: &GoogleConv, new: &GoogleConv) -> bool {
     })
 }
 
+/// The open chat was read again and ends in a message from someone else that wasn't there
+/// before. (Checking only the end keeps loading earlier messages from counting.)
+pub fn has_new_incoming(old: &GoogleConv, new: &GoogleConv) -> bool {
+    let same = |a: &GoogleItem, b: &GoogleItem| {
+        if a.key.is_empty() || b.key.is_empty() { a.text == b.text && a.media == b.media } else { a.key == b.key }
+    };
+    let Some(last) = new.items.iter().rev().find(|i| !i.divider) else { return false };
+    old.id == new.id && !last.outgoing && old.items.iter().any(|i| !i.divider)
+        && !old.items.iter().any(|i| !i.divider && same(i, last))
+}
+
 pub fn within_minute(first: u64, next: u64) -> bool {
     next >= first && next - first <= 60_000
 }
@@ -417,6 +428,20 @@ mod tests {
         conv.items[0].key = "msg".into();
         conv.id = "other".into();
         assert!(!has_edit(&old, &conv));
+    }
+
+    #[test]
+    fn only_a_new_last_message_from_someone_else_is_new() {
+        let item = |key: &str, outgoing: bool| GoogleItem { key: key.into(), outgoing, text: key.into(), ..Default::default() };
+        let conv = |items| GoogleConv { id: "chat".into(), found: true, items };
+        let old = conv(vec![item("a", false)]);
+        assert!(has_new_incoming(&old, &conv(vec![item("a", false), item("b", false)])));
+        assert!(!has_new_incoming(&old, &conv(vec![item("a", false), item("b", true)])));
+        assert!(!has_new_incoming(&old, &conv(vec![item("earlier", false), item("a", false)])));
+        assert!(!has_new_incoming(&conv(vec![]), &old));
+        let mut other = conv(vec![item("b", false)]);
+        other.id = "other".into();
+        assert!(!has_new_incoming(&old, &other));
     }
 
     #[test]

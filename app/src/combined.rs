@@ -58,6 +58,25 @@ impl ChatFilter {
     }
 }
 
+/// A question Google's page is asking, to be asked by the app instead.
+pub struct GooglePrompt {
+    pub title: String,
+    pub text: String,
+    pub buttons: Vec<String>,
+    /// Each checkbox's label and whether it is ticked.
+    pub checks: Vec<(String, bool)>,
+}
+
+pub fn parse_google_prompt(body: &str) -> Option<GooglePrompt> {
+    let cut = |s: &str| s.chars().take(600).collect::<String>();
+    let mut parts = body.split('\x1e');
+    let title = cut(parts.next()?);
+    let text = cut(parts.next()?);
+    let buttons: Vec<String> = parts.next()?.split('\x1f').filter(|b| !b.is_empty()).take(4).map(cut).collect();
+    let checks = parts.take(6).filter_map(|c| c.split_once('\x1f')).map(|(label, on)| (cut(label), on == "1")).collect();
+    (!buttons.is_empty()).then_some(GooglePrompt { title, text, buttons, checks })
+}
+
 /// Reads the page's report: records split by \x1e, fields by \x1f (id, name, snippet, time, unread).
 pub fn parse_google_report(body: &str) -> Vec<GoogleChat> {
     body.split('\x1e')
@@ -485,6 +504,15 @@ mod tests {
         assert!(chats[0].unread && !chats[1].unread);
         assert!(safe_id("abc-123_X"));
         assert!(!safe_id("a'b") && !safe_id(""));
+    }
+
+    #[test]
+    fn prompt_report() {
+        let q = parse_google_prompt("Block?\x1eNo more messages.\x1eCancel\x1fOK\x1eReport spam\x1f1").unwrap();
+        assert_eq!((q.title.as_str(), q.text.as_str()), ("Block?", "No more messages."));
+        assert_eq!(q.buttons, ["Cancel", "OK"]);
+        assert_eq!(q.checks, [("Report spam".to_owned(), true)]);
+        assert!(parse_google_prompt("Block?\x1etext\x1e").is_none());
     }
 
     #[test]

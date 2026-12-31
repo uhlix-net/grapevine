@@ -95,6 +95,8 @@ struct PageAction {
     /// Where the person was, to return there once Google's question is answered.
     back: View,
     asking: bool,
+    /// Google's question, while the app is asking it.
+    prompt: Option<combined::GooglePrompt>,
 }
 
 fn bold() -> FontFamily {
@@ -129,6 +131,8 @@ struct Shared {
     new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
+    /// A question that action raised, for the app to ask.
+    action_prompt: Option<combined::GooglePrompt>,
     /// Why the last Google reaction wasn't added.
     react_failed: Option<String>,
     /// Google's archived chats, as last read from the page.
@@ -680,6 +684,11 @@ impl DeskApp {
                     s.react_failed = Some(why.chars().take(160).collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("dialog|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.action_prompt = combined::parse_google_prompt(rest);
+                }
+                c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("action|") {
                 let mut parts = rest.splitn(3, '|');
                 let state = parts.next().unwrap_or("").to_owned();
@@ -1222,7 +1231,7 @@ impl DeskApp {
                 let _ = wv.evaluate_script(&format!("window.__smsDeskAction&&window.__smsDeskAction('{key}','{act}')"));
                 // The page works out of sight; it is shown only if Google asks a question.
                 self.google_action = Some(PageAction {
-                    key, act, started: Instant::now(), back: self.view.clone(), asking: false,
+                    key, act, started: Instant::now(), back: self.view.clone(), asking: false, prompt: None,
                 });
                 self.notice(format!("{}…", google_action_words(act)));
             }
@@ -1255,9 +1264,12 @@ impl DeskApp {
         match state {
             "ask" => {
                 action.asking = true;
+                action.prompt = None;
                 self.google_action = Some(action);
                 self.show_web();
+                self.notice("Answer Google's question on its page.");
             }
+            "cancelled" => self.notice("Cancelled."),
             // Google's question was answered: the chat went ("done") or stayed ("kept").
             "done" | "kept" => {
                 if self.view == View::Web {
@@ -1267,6 +1279,13 @@ impl DeskApp {
                     } else {
                         self.view = action.back;
                     }
+                } else if state == "kept" {
+                    self.notice("Google Messages still lists that chat. Check it in Google's page.");
+                } else {
+                    if removes && open_now {
+                        self.go_home();
+                    }
+                    self.notice(format!("Google Messages: {text}."));
                 }
             }
             "ok" => {
@@ -1287,6 +1306,42 @@ impl DeskApp {
                 ));
             }
             _ => self.notice(format!("Google Messages couldn't confirm that ({text}).")),
+        }
+    }
+
+    /// Asks what Google's page is asking, and passes the answer back to it.
+    fn google_question(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.google_action.as_mut() else { return };
+        let Some(prompt) = action.prompt.as_mut() else { return };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("google-question")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(if prompt.title.is_empty() { "Google Messages asks" } else { &prompt.title });
+            if !prompt.text.is_empty() {
+                ui.label(&prompt.text);
+            }
+            for (label, on) in &mut prompt.checks {
+                ui.checkbox(on, label.as_str());
+            }
+            ui.horizontal(|ui| {
+                for (i, label) in prompt.buttons.iter().enumerate() {
+                    if ui.button(label).clicked() {
+                        choice = Some(i as i32);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(-1);
+        }
+        let Some(choice) = choice else { return };
+        let checked: Vec<&str> = prompt.checks.iter().map(|(_, on)| if *on { "true" } else { "false" }).collect();
+        let script = format!("window.__smsDeskAnswer&&window.__smsDeskAnswer({choice},[{}])", checked.join(","));
+        action.prompt = None;
+        action.asking = false;
+        action.started = Instant::now();
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script(&script);
         }
     }
 
@@ -3096,6 +3151,12 @@ impl eframe::App for DeskApp {
         if let Some(why) = failed {
             self.notice(format!("Couldn't react: {why}."));
         }
+        // While Google's page is what's showing, its question is answered right there.
+        let prompt = self.shared.lock().unwrap().action_prompt.take();
+        if let (Some(prompt), Some(action)) = (prompt, self.google_action.as_mut()) {
+            action.asking = true;
+            action.prompt = (self.view != View::Web).then_some(prompt);
+        }
         let result = self.shared.lock().unwrap().action_result.take();
         if let Some((state, _act, text)) = result {
             self.page_action_report(&state, &text);
@@ -3129,7 +3190,7 @@ impl eframe::App for DeskApp {
             }
         }
 
-        if self.picker_uses_page() || self.archive_chosen.is_some() {
+        if self.picker_uses_page() || self.archive_chosen.is_some() || self.google_action.is_some() {
             let at = self.shared.lock().unwrap().new_chat_click.take();
             if let (Some((x, y)), Some(wv)) = (at, &self.webview) {
                 #[cfg(target_os = "macos")]
@@ -3388,6 +3449,7 @@ impl eframe::App for DeskApp {
                 self.editing = Some((key, target_ms, original, text));
             }
         }
+        self.google_question(&ctx);
         self.photo_viewer(&ctx);
         self.sync_page_list();
         let dark = self.palette(&ctx).dark;

@@ -45,6 +45,9 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Thu Dec 31 2026 Grapevine builder - 0.5.2~rc2-41
+- Ask Google's Block and report question in the app instead of showing its page
+
 * Wed Dec 30 2026 Grapevine builder - 0.5.2~rc1-40
 - Received Google Messages can be reacted to, and their reactions are shown.
 

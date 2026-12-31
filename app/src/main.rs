@@ -316,6 +316,74 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     }
     post('unarchived', id);
   });
+  // Google's questions (Block & report...) are asked by the app: the dialog is read out as
+  // 'dialog|<title>\x1e<text>\x1e<button>\x1f...\x1e<checkbox>\x1f<1|0>...' and answered here.
+  let answer = null;
+  window.__smsDeskAnswer = (choice, checked) => { if (answer) answer({ choice, checked }); };
+  // Null when it holds something the app can't offer, so the page has to be shown.
+  const readDialog = d => {
+    if (d.querySelector('input:not([type="checkbox"]), textarea, select, mat-radio-button, [role="radio"]')) return null;
+    const boxes = [...d.querySelectorAll('mat-checkbox, mat-slide-toggle, input[type="checkbox"], [role="checkbox"], [role="switch"]')]
+      .filter((e, _, all) => !all.some(o => o !== e && o.contains(e)));
+    const checks = boxes.map(host => {
+      const input = host.matches('input, [role="checkbox"], [role="switch"]') ? host : host.querySelector('input, [role="checkbox"], [role="switch"]');
+      const holder = host.closest('label') || (input && input.labels && input.labels[0]);
+      const label = itemText(host) || (holder ? itemText(holder) : '') || btnLabel(input || host);
+      return { input, holder, label, checked: !!input && (input.checked === true || input.getAttribute('aria-checked') === 'true') };
+    });
+    const buttons = [...d.querySelectorAll('button, [role="button"]')]
+      .filter(b => !boxes.some(x => x.contains(b)))
+      .map(el => ({ el, label: itemText(el) || btnLabel(el) })).filter(b => b.label);
+    if (!buttons.length || buttons.length > 4 || checks.some(c => !c.input || !c.label)) return null;
+    const head = d.querySelector('[mat-dialog-title], .mat-mdc-dialog-title, h1, h2, h3');
+    const skip = [head, ...boxes, ...checks.map(c => c.holder), ...buttons.map(b => b.el)].filter(Boolean);
+    const words = [];
+    const walker = document.createTreeWalker(d, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode())
+      if (!skip.some(e => e.contains(n)) && !n.parentElement.closest('mat-icon, style, [aria-hidden="true"]')) words.push(n.textContent);
+    return { title: head ? itemText(head) : '', text: clean(words.join(' ')), buttons, checks };
+  };
+  const closed = async (d, tries) => {
+    for (let i = 0; i < tries && d.isConnected; i++) await sleep(100);
+    return !d.isConnected;
+  };
+  // Puts one dialog's question to the person and carries out their answer. Returns 'cancelled',
+  // 'answered', or 'page' when it has to be answered on Google's own page instead.
+  const relay = async d => {
+    let q = null;
+    for (let i = 0; i < 15 && !(q = readDialog(d)); i++) await sleep(100);
+    if (!q) return 'page';
+    window.ipc.postMessage('dialog|' + [q.title, q.text, q.buttons.map(b => b.label).join('\x1f'),
+      ...q.checks.map(c => c.label + '\x1f' + (c.checked ? '1' : '0'))].map(s => s.replace(/[\x1e\r\n]/g, ' ')).join('\x1e'));
+    const given = await new Promise(resolve => {
+      const watch = setInterval(() => { if (!d.isConnected) { clearInterval(watch); resolve(null); } }, 200);
+      answer = a => { clearInterval(watch); resolve(a); };
+    });
+    answer = null;
+    if (!given) return 'answered';
+    const cancel = given.choice < 0 || /^(cancel|no|close|not now)$/i.test(q.buttons[given.choice]?.label || '');
+    if (!cancel) q.checks.forEach((c, i) => {
+      const now = c.input.checked === true || c.input.getAttribute('aria-checked') === 'true';
+      if (now !== !!given.checked[i]) c.input.click();
+    });
+    const button = given.choice < 0
+      ? q.buttons.find(b => /^(cancel|no|close|not now)$/i.test(b.label))?.el
+      : q.buttons[given.choice]?.el;
+    if (button) button.click();
+    else {
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      const bd = document.querySelector('.cdk-overlay-backdrop'); if (bd) bd.click();
+    }
+    if (!await closed(d, 20)) {
+      if (!button) return 'page';
+      // One real click, where the app can give one.
+      button.scrollIntoView({ block: 'nearest' });
+      const r = button.getBoundingClientRect();
+      window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      if (!await closed(d, 20)) return 'page';
+    }
+    return cancel ? 'cancelled' : 'answered';
+  };
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
     try {
@@ -363,8 +431,17 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (removes && !(await gone())) return post(false, 'Google did not act on it');
         return post(true, label);
       }
-      report('ask', act, label);
-      while (asked.isConnected) await sleep(200);
+      // One question, or a few in a row.
+      for (let step = 0; asked && step < 3; step++) {
+        const outcome = await relay(asked);
+        if (outcome === 'page') {
+          report('ask', act, label);
+          while (asked.isConnected) await sleep(200);
+        } else if (outcome === 'cancelled') return report('cancelled', act, label);
+        before.add(asked);
+        asked = null;
+        for (let i = 0; i < 8 && !asked; i++) { await sleep(75); asked = dialogs().find(d => !before.has(d) && d.isConnected); }
+      }
       report(!removes || await gone() ? 'done' : 'kept', act, label);
     } catch (e) { post(false, String((e && e.message) || e)); }
   };

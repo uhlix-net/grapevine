@@ -347,6 +347,11 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     for (let i = 0; i < tries && d.isConnected; i++) await sleep(100);
     return !d.isConnected;
   };
+  // Tag and attribute names only: no names, numbers or messages.
+  const dialogLayout = d => {
+    const out = [d, ...d.querySelectorAll('*')].slice(0, 300).map(e => e.tagName.toLowerCase() + ' [' + e.getAttributeNames().join(' ') + ']');
+    if (window.ipc) window.ipc.postMessage('dialoglayout|' + out.join('\n'));
+  };
   // Puts one dialog's question to the person and carries out their answer. Returns 'cancelled',
   // 'answered', or 'page' when it has to be answered on Google's own page instead.
   const relay = async d => {
@@ -435,6 +440,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       for (let step = 0; asked && step < 3; step++) {
         const outcome = await relay(asked);
         if (outcome === 'page') {
+          dialogLayout(asked);
           report('ask', act, label);
           while (asked.isConnected) await sleep(200);
         } else if (outcome === 'cancelled') return report('cancelled', act, label);

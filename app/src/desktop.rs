@@ -684,6 +684,8 @@ impl DeskApp {
                     s.react_failed = Some(why.chars().take(160).collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(layout) = body.strip_prefix("dialoglayout|") {
+                let _ = std::fs::write(crate::app_folder().join("dialog-layout.txt"), layout);
             } else if let Some(rest) = body.strip_prefix("dialog|") {
                 if let Ok(mut s) = s_ipc.lock() {
                     s.action_prompt = combined::parse_google_prompt(rest);
@@ -1228,6 +1230,7 @@ impl DeskApp {
                     return;
                 }
                 let Some(wv) = &self.webview else { return };
+                self.shared.lock().unwrap().new_chat_click = None;
                 let _ = wv.evaluate_script(&format!("window.__smsDeskAction&&window.__smsDeskAction('{key}','{act}')"));
                 // The page works out of sight; it is shown only if Google asks a question.
                 self.google_action = Some(PageAction {
@@ -1340,6 +1343,7 @@ impl DeskApp {
         action.prompt = None;
         action.asking = false;
         action.started = Instant::now();
+        self.shared.lock().unwrap().new_chat_click = None;
         if let Some(wv) = &self.webview {
             let _ = wv.evaluate_script(&script);
         }

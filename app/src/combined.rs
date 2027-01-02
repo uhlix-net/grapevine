@@ -140,7 +140,7 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
         return None;
     }
     let mut remaining = 32;
-    let items = rest
+    let mut items: Vec<GoogleItem> = rest
         .split('\x1e')
         .filter_map(|rec| {
             let f: Vec<&str> = rec.split('\x1f').collect();
@@ -175,6 +175,17 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
             (matches!(f[0], "d" | "m") && !(item.text.is_empty() && item.media.is_empty())).then_some(item)
         })
         .collect();
+    // Google names the sender on the first of a run only; each message is to carry it.
+    let mut last = String::new();
+    for item in &mut items {
+        if item.outgoing || item.divider {
+            last.clear();
+        } else if item.sender.is_empty() {
+            item.sender.clone_from(&last);
+        } else {
+            last.clone_from(&item.sender);
+        }
+    }
     Some(GoogleConv { id: id.to_owned(), found, items })
 }
 
@@ -373,6 +384,14 @@ pub fn parse_google_time(text: &str, now: DateTime<Local>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_senders_run_of_group_messages_all_carry_the_name() {
+        let m = |sent: &str, who: &str| format!("m\x1f{sent}\x1f{who}\x1fhi\x1f\x1f");
+        let body = format!("17|1|{}", [m("0", "Ann"), m("0", ""), m("1", ""), m("0", ""), m("0", "Bob"), m("0", "")].join("\x1e"));
+        let names: Vec<String> = parse_google_messages(&body).unwrap().items.into_iter().map(|i| i.sender).collect();
+        assert_eq!(names, ["Ann", "Ann", "", "", "Bob", "Bob"]);
+    }
 
     #[test]
     fn google_status_comes_with_the_sent_field() {

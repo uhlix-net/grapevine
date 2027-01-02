@@ -182,6 +182,62 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       done('');
     } catch (e) { done(''); }
   };
+  // A new group: Google's "Start group" button, each person found again by name and number,
+  // the name, then Next. Reports 'group|ok|<chat id>|<1 if the name was taken>' or
+  // 'group|fail|<why>'. Nothing is sent to anyone.
+  const chips = () => document.querySelectorAll('[data-e2e-input-contact] .contact-chip, mw-contact-chips-input .contact-chip').length;
+  const realClick = el => {
+    el.scrollIntoView({ block: 'nearest' });
+    const r = el.getBoundingClientRect();
+    window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+  };
+  const until = async (test, n = 30) => { for (let i = 0; i < n; i++) { const v = test(); if (v) return v; await sleep(100); } return null; };
+  window.__smsDeskStartGroup = async (people, groupName) => {
+    const post = text => { if (window.ipc) window.ipc.postMessage('group|' + text); };
+    const fail = why => post('fail|' + clean(why));
+    try {
+      if (!onNew()) return fail('the new chat screen is not open on the page');
+      const start = [...document.querySelectorAll('button, a, [role="button"]')]
+        .find(b => /(start|new|create) (a )?group/i.test(btnLabel(b) + ' ' + clean(b.textContent)));
+      if (!start) return fail('the Start group button was not found');
+      start.click();
+      await sleep(400);
+      const digits = s => s.replace(/\D/g, '');
+      for (const [name, number] of people) {
+        const box = searchBox();
+        if (!box) return fail('the search box was not found');
+        const before = chips();
+        typeInto(box, number || name);
+        const row = await until(() => contactRows().find(r => {
+          const c = contactOf(r);
+          return number ? digits(c[1] || c[0]).endsWith(digits(number)) && (!name || c[0] === name || !c[1]) : c[0] === name;
+        }));
+        const target = row && (row.querySelector('button, a, [role="button"], [role="option"]') || row);
+        if (target) target.click();
+        else if (!name && number) {
+          for (const t of ['keydown', 'keypress', 'keyup'])
+            box.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        } else return fail((name || number) + ' was not found on the page');
+        if (!await until(() => chips() > before)) {
+          if (target) realClick(target);
+          if (!await until(() => chips() > before)) return fail((name || number) + " couldn't be added");
+        }
+      }
+      let named = false;
+      if (groupName) {
+        const field = await until(() => document.querySelector('input[data-e2e-group-name-input]'), 20);
+        if (field) { typeInto(field, groupName); named = true; await sleep(200); }
+      }
+      const next = await until(() => document.querySelector('button[data-e2e-next-button]'));
+      if (!next) return fail('the Next button was not found');
+      next.click();
+      if (!await until(() => convId())) {
+        realClick(next);
+        if (!await until(() => convId())) return fail("the group didn't open");
+      }
+      post('ok|' + convId() + '|' + (named ? '1' : '0'));
+    } catch (e) { fail(String((e && e.message) || e)); }
+  };
   window.__smsDeskLeaveNew = () => {
     if (!onNew()) return;
     const back = returnTo && anchorFor(returnTo);
@@ -614,7 +670,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         const b = (textEl || w.querySelector('mws-message-part-content') || w).getBoundingClientRect();
         outgoing = b.width > 0 && b.left + b.width / 2 > mid;
       }
-      const sender = pick(w, ['.sender-name', '[data-e2e-sender-name]', 'mws-message-sender', '[class*="sender-name"]']);
+      const sender = outgoing ? '' : pick(w, ['.participant-display-name-text', '.sender-name', '[data-e2e-sender-name]', 'mws-message-sender', '[class*="sender-name"]']);
       let time = pick(w, ['mws-relative-timestamp', '.timestamp', '[data-e2e-message-timestamp]']);
       if (!time) {
         for (const e of [w, ...w.querySelectorAll('[aria-label]')]) {
@@ -847,7 +903,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           pendingPhoto = pending;
           window.addEventListener('click', guard, true);
           setTimeout(pending.cancel, 2000);
-          if (!window.__grapevineNativeClick) return 'at:' + x + ',' + y;
+          if (!window.__grapevineNativeClick && !(window.__grapevineLinuxClick && target.button.closest('mw-message-send-button')))
+            return 'at:' + x + ',' + y;
           window.ipc.postMessage('click|' + x + ',' + y);
           for (let k = 0; k < 15 && !pending.clicked; k++) await sleep(100);
           const result = await window.__smsDeskPhotoResult(token);
@@ -1005,7 +1062,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       };
       // Where Google ignores scripted input and the app can click for real (macOS): one
       // click and no retries, so a message is never sent twice.
-      if (window.__grapevineNativeClick) {
+      const needsReal = b => b && window.__grapevineLinuxClick && b.closest('mw-message-send-button');
+      if (window.__grapevineNativeClick || needsReal(btns[0])) {
         const button = btns[0];
         if (!button) return post(false, 'no Send button was found');
         const r = button.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;

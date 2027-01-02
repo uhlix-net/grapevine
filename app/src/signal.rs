@@ -219,6 +219,8 @@ pub struct State {
     /// People who can be messaged: (chat key, name, number).
     pub contacts: Vec<(String, String, String)>,
     pub photo_result: Option<(u64, bool)>,
+    /// A group this window asked for, now made: its chat key.
+    pub created_group: Option<String>,
 }
 
 pub enum Command {
@@ -243,6 +245,8 @@ pub enum Command {
     Mute { key: String, on: bool },
     /// Mark a chat unread (or read) on this computer.
     MarkUnread { key: String, on: bool },
+    /// Create a Signal group with these people ("c:<id>" keys) and open it.
+    CreateGroup { name: String, members: Vec<String> },
     /// Unlink this computer from the phone and forget everything.
     Unlink,
 }
@@ -257,6 +261,8 @@ struct Saved {
     unread: HashMap<String, u32>,
     /// How far into each chat the other devices have been told it's read (this run only).
     told: HashMap<String, u64>,
+    /// Groups made here, and when: listed before anything has been said in them.
+    created: HashMap<String, u64>,
 }
 
 impl Saved {
@@ -268,6 +274,7 @@ impl Saved {
             muted: HashSet::new(),
             unread: HashMap::new(),
             told: HashMap::new(),
+            created: HashMap::new(),
         };
         if let Ok(text) = std::fs::read_to_string(dir.join("chat-settings.txt")) {
             for line in text.lines() {
@@ -282,6 +289,11 @@ impl Saved {
                     }
                     "muted" => {
                         s.muted.insert(key.to_owned());
+                    }
+                    "created" => {
+                        if let Some(at) = parts.next().and_then(|n| n.parse().ok()) {
+                            s.created.insert(key.to_owned(), at);
+                        }
                     }
                     "unread" => {
                         let n = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1u32);
@@ -301,6 +313,7 @@ impl Saved {
         lines.extend(self.archived.iter().map(|k| format!("archived {k}")));
         lines.extend(self.muted.iter().map(|k| format!("muted {k}")));
         lines.extend(self.unread.iter().filter(|(_, n)| **n > 0).map(|(k, n)| format!("unread {k} {n}")));
+        lines.extend(self.created.iter().map(|(k, at)| format!("created {k} {at}")));
         lines.sort_unstable();
         let _ = std::fs::write(self.dir.join("chat-settings.txt"), lines.join("\n"));
     }
@@ -798,6 +811,7 @@ async fn handle(
             saved.unread.remove(&key);
             saved.archived.remove(&key);
             saved.muted.remove(&key);
+            saved.created.remove(&key);
             saved.save();
             if open.as_deref() == Some(key.as_str()) {
                 *open = None;
@@ -837,6 +851,47 @@ async fn handle(
             saved.save();
             dirty.set(true);
         }
+        Command::CreateGroup { name, members } => {
+            let Some(acis) = group_members(&members) else {
+                ui.notice("A Signal group can only have Signal contacts.");
+                return false;
+            };
+            match sender.create_group(name.trim(), &acis).await {
+                Ok((master_key, invited)) => {
+                    let key = key_of(&Thread::Group(master_key));
+                    let ts = now_ms();
+                    // The first group message tells everyone about the group. Invited people
+                    // aren't members yet, so theirs goes to them directly.
+                    let notice = DataMessage {
+                        timestamp: Some(ts),
+                        group_v2: Some(GroupContextV2 { master_key: Some(master_key.to_vec()), revision: Some(0), ..Default::default() }),
+                        ..Default::default()
+                    };
+                    let mut failed = send_data(sender, &key, notice.clone(), ts).await.err();
+                    for aci in &invited {
+                        if let Err(e) = sender.send_message(ServiceId::Aci(*aci), notice.clone(), ts).await {
+                            failed = Some(e.to_string());
+                        }
+                    }
+                    saved.created.insert(key.clone(), ts);
+                    saved.save();
+                    *open = Some(key.clone());
+                    ui.update(|s| {
+                        s.open = Some(key.clone());
+                        s.messages.clear();
+                        s.created_group = Some(key.clone());
+                    });
+                    load_messages(manager, &key, me, names, ui).await;
+                    if let Some(e) = failed {
+                        ui.notice(format!("The group was created, but not everyone could be told yet — {e}"));
+                    } else if !invited.is_empty() {
+                        ui.notice(format!("Group created. {} invited; they join when they accept.", people(invited.len())));
+                    }
+                    dirty.set(true);
+                }
+                Err(e) => ui.notice(format!("Couldn't create the group — {e}")),
+            }
+        }
         Command::Unlink => {
             let _ = manager.unlink_self().await;
             let mut store = manager.store().clone();
@@ -847,12 +902,29 @@ async fn handle(
             saved.archived.clear();
             saved.muted.clear();
             saved.unread.clear();
+            saved.created.clear();
             saved.save();
             saved.save_seen();
             return true;
         }
     }
     false
+}
+
+/// The account ids behind "c:<id>" chat keys; None if any is not a Signal person.
+fn group_members(keys: &[String]) -> Option<Vec<Aci>> {
+    let acis: Option<Vec<Aci>> = keys
+        .iter()
+        .map(|k| match thread_from_key(k) {
+            Some(Thread::Contact(ServiceId::Aci(aci))) => Some(aci),
+            _ => None,
+        })
+        .collect();
+    acis.filter(|a| !a.is_empty())
+}
+
+fn people(n: usize) -> String {
+    if n == 1 { "1 person was".into() } else { format!("{n} people were") }
 }
 
 /// Another device read these: each of those chats has at most the newer messages unread.
@@ -1006,8 +1078,12 @@ async fn refresh_chats(manager: &Mgr, saved: &Saved, names: &Rc<RefCell<Names>>,
         let params = MessagesQueryParams::from(..).limit(30);
         let Ok(messages) = store.messages(&thread, params).await else { continue };
         let last = messages.flatten().find_map(|c| text_of(&c, &me).map(|(t, out)| (t, out, activity_ms(&c))));
-        let Some((text, outgoing, time_ms)) = last else { continue };
         let key = key_of(&thread);
+        let (text, outgoing, time_ms) = match (last, saved.created.get(&key)) {
+            (Some(last), _) => last,
+            (None, Some(&made)) => ("Group created".to_owned(), false, made),
+            (None, None) => continue,
+        };
         let (name, group) = match &thread {
             Thread::Group(k) => {
                 let t = group_titles.get(k).cloned().unwrap_or_default();
@@ -1086,7 +1162,12 @@ async fn load_messages(manager: &Mgr, key: &str, me: &uuid_type::Uuid, names: &R
             text = body;
         }
         let editable = outgoing && original_data(c).is_some_and(editable_text);
-        let sender = if group && !outgoing { names.person(manager, &c.metadata.sender).await } else { String::new() };
+        let sender = if group && !outgoing {
+            Some(names.person(manager, &c.metadata.sender).await).filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Unknown member".to_owned())
+        } else {
+            String::new()
+        };
         let time_ms = c.timestamp();
         let mut reactions: Vec<(String, u32)> = Vec::new();
         let mut mine = None;
@@ -1682,6 +1763,16 @@ mod tests {
         assert_eq!(s.unread.get("a"), None);
         s.note_message("b", true, false, false);
         assert_eq!(s.unread.get("b"), None);
+    }
+
+    #[test]
+    fn signal_groups_take_only_signal_people() {
+        let id = "c:6a1f3c2e-8b4d-4e6a-9a51-2f7b0c9d1e23".to_owned();
+        assert_eq!(group_members(std::slice::from_ref(&id)).map(|a| a.len()), Some(1));
+        // A Google chat id, a Signal group, or nobody.
+        assert!(group_members(&[id.clone(), "17".to_owned()]).is_none());
+        assert!(group_members(&[id, format!("g:{}", "ab".repeat(32))]).is_none());
+        assert!(group_members(&[]).is_none());
     }
 
     #[test]

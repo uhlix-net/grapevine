@@ -45,6 +45,11 @@ install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/grapevine.metainfo.xml
 %{_metainfodir}/grapevine.metainfo.xml
 
 %changelog
+* Fri Jan 01 2027 Grapevine builder - 0.5.2~rc3-42
+- Create and name group chats from the address book
+- The sender's name is shown above each message in group chats
+- Linux: send to Google Messages group chats
+
 * Thu Dec 31 2026 Grapevine builder - 0.5.2~rc2-41
 - Ask Google's Block and report question in the app instead of showing its page
 

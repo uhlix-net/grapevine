@@ -17,7 +17,10 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{
+        decrypt_group, AccessControl, AccessRequired, GroupMemberCandidate, GroupOperations,
+        GroupsManager, InMemoryCredentialsCache,
+    },
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
@@ -628,6 +631,70 @@ impl<S: Store> Manager<S, Registered> {
             .save_profile_avatar(uuid, profile_key, path, &avatar)
             .await;
         Ok(Some(avatar))
+    }
+
+    /// Grapevine: creates a group (GroupsV2) with this account as its administrator and
+    /// `members` in it, and saves it here. Members whose profile key isn't known, or whose
+    /// credential can't be had, are invited instead; they are returned second.
+    /// Nothing is sent to anyone: the caller sends the first group message.
+    pub async fn create_group(
+        &mut self,
+        title: &str,
+        members: &[Aci],
+    ) -> Result<([u8; 32], Vec<Aci>), Error<S::Error>> {
+        let mut master_key = [0u8; 32];
+        rand::Fill::fill(&mut master_key, &mut rng());
+        let server_public_params = self.state.service_configuration().zkgroup_server_public_params;
+        let mut websocket = self.identified_websocket(false).await?;
+        let me = self.state.data.service_ids.aci();
+        let own = websocket
+            .retrieve_expiring_profile_key_credential(
+                &mut rng(),
+                me,
+                self.state.data.profile_key,
+                &server_public_params,
+            )
+            .await?;
+        let mut candidates = Vec::new();
+        let mut invited = Vec::new();
+        for &aci in members {
+            let credential = match self.store.profile_key(&ServiceId::Aci(aci)).await {
+                Ok(Some(key)) => websocket
+                    .retrieve_expiring_profile_key_credential(&mut rng(), aci, key, &server_public_params)
+                    .await
+                    .inspect_err(|error| warn!(%error, "no credential; inviting the member instead"))
+                    .ok(),
+                _ => None,
+            };
+            if credential.is_none() {
+                invited.push(aci);
+            }
+            candidates.push(GroupMemberCandidate { service_id: ServiceId::Aci(aci), credential });
+        }
+        // The same rights Signal's own apps give a new group: members may edit it and add people.
+        let access = AccessControl {
+            attributes: AccessRequired::Member,
+            members: AccessRequired::Member,
+            add_from_invite_link: AccessRequired::Unsatisfiable,
+            member_label: AccessRequired::Member,
+        };
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
+        let group = GroupOperations::new(secret).encrypt_group_with_credentials(
+            title,
+            None,
+            None,
+            Some(&access),
+            &own,
+            &candidates,
+            &server_public_params,
+            String::new(),
+            &mut rng(),
+        )
+        .map_err(|_| Error::ServiceError(ServiceError::GroupsV2Error))?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        groups_manager.create_group(&mut rng(), &master_key, group).await?;
+        upsert_group(&self.store, &mut groups_manager, &master_key, &0).await?;
+        Ok((master_key, invited))
     }
 
     async fn groups_manager(

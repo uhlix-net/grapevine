@@ -147,6 +147,8 @@ struct Shared {
     new_chat: Option<String>,
     /// Where the page wants a real click to start it.
     new_chat_click: Option<(f64, f64)>,
+    /// How starting a Google group went: its chat id and whether the name was taken, or why not.
+    new_group: Option<Result<(String, bool), String>>,
     /// Whether the last reading of them worked, until the app has seen it.
     archive_result: Option<bool>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
@@ -158,7 +160,7 @@ struct Shared {
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
     /// Where the page asks for a real click (CSS pixels), while sending.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     click_at: Option<(f64, f64)>,
     photo_result: Option<(u64, bool, String)>,
     /// A full-size picture the page sent back: (viewer token, base64).
@@ -455,6 +457,7 @@ impl DeskApp {
             picker = Some(Picker::Contacts {
                 source: if sample_google { Source::Messages } else { Source::Signal },
                 query: String::new(), asked: Instant::now(), opened: Instant::now(), starting: false,
+                                group: None,
             });
         }
         if link_check {
@@ -601,6 +604,11 @@ impl DeskApp {
                     s.new_chat = Some(rest.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("group|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.new_group = Some(newchat::parse_group_result(rest));
+                }
+                c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("archiveopen|") {
                 let (state, detail) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
@@ -651,7 +659,7 @@ impl DeskApp {
                     c_ipc.request_repaint();
                 }
             } else if let Some(_at) = body.strip_prefix("click|") {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some((x, y)) = _at.split_once(',') {
                     if let (Ok(x), Ok(y), Ok(mut s)) = (x.parse(), y.parse(), s_ipc.lock()) {
                         s.click_at = Some((x, y));
@@ -731,7 +739,7 @@ impl DeskApp {
         };
         #[cfg(target_os = "linux")]
         let result = WebView::new(frame, px, crate::data_dir(self.screenshot.is_some()), &start_url,
-            dark, STATUS_SCRIPT, ipc, load, title_changed);
+            dark, &format!("window.__grapevineLinuxClick = true;\n{STATUS_SCRIPT}"), ipc, load, title_changed);
         #[cfg(any(windows, target_os = "macos"))]
         let result = {
             #[cfg(windows)]
@@ -2180,7 +2188,7 @@ impl DeskApp {
                         let mark = (m.status != signal::Status::None
                             && (!time.is_empty() || messages.get(i+1).is_none_or(|n| !n.outgoing || n.status != m.status)))
                             .then_some(m.status);
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, &m.reactions, photo_layout(m), m.files.len(), &time, mark));
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.sender, &m.text, &m.reactions, photo_layout(m), m.files.len(), &time, mark));
                         match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, if ready { QUICK_REACTIONS } else { &[] }, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
@@ -3183,13 +3191,16 @@ impl eframe::App for DeskApp {
         }
 
         // Only ever click while something the person chose to send is waiting.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let at = self.shared.lock().unwrap().click_at.take();
             let sending = self.google_sending.is_some()
                 || self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
             if let (Some((x, y)), true, Some(wv)) = (at, sending, &self.webview) {
+                #[cfg(target_os = "macos")]
                 mac_click(wv, x * self.zoom(), y * self.zoom());
+                #[cfg(target_os = "linux")]
+                wv.click(x * self.zoom(), y * self.zoom());
                 let _ = wv.focus_parent();
             }
         }
@@ -3205,7 +3216,7 @@ impl eframe::App for DeskApp {
                     cdp::click(&wv.webview(), x, y);
                 }
                 #[cfg(target_os = "linux")]
-                let _ = (x, y, wv);
+                wv.click(x * self.zoom(), y * self.zoom());
             }
         }
 
@@ -4132,7 +4143,6 @@ fn bubble(
             .map(|l| p.layout_no_wrap(l.to_owned(), FontId::proportional(text_size), color).size().x)
             .fold(0.0f32, f32::max),
         p.layout_no_wrap(time.to_owned(), FontId::proportional(10.5), color).size().x,
-        p.layout_no_wrap(m.sender.clone(), FontId::new(12.0, bold()), color).size().x,
         // A quoted message: its writer and (one line of) its text, inside the quote box.
         m.quote.as_ref().map_or(0.0, |(who, text)| {
             let first = text.replace('\n', " ");
@@ -4177,6 +4187,14 @@ fn bubble(
             })
             .collect()
     };
+    // In group chats, who wrote it, above the message.
+    if !m.sender.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(&m.sender).size(12.0).family(bold()).color(pal.accent));
+        });
+    }
     let row = ui.horizontal(|ui| {
         let mut buttons = Vec::new();
         if m.outgoing {
@@ -4200,9 +4218,6 @@ fn bubble(
                 ui.set_width(content_w);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if !m.sender.is_empty() {
-                        ui.label(egui::RichText::new(&m.sender).size(12.0).family(bold()).color(color));
-                    }
                     if let Some((who, text)) = &m.quote {
                         // The message this one replies to, in a tinted box with a bar on its left.
                         let tint = if m.outgoing || pal.dark {

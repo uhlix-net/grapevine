@@ -23,6 +23,11 @@ pub(super) struct Group {
 /// Fewest people, besides this account, that make a group.
 const GROUP_MIN: usize = 2;
 
+/// The name to find on Google's page: none for a number that was typed in.
+fn page_name(person: &Contact) -> &str {
+    if person.1 == person.2 { "" } else { &person.1 }
+}
+
 /// Adds the person, or takes them out again.
 fn toggle(members: &mut Vec<Contact>, person: Contact) {
     match members.iter().position(|m| *m == person) {
@@ -348,7 +353,7 @@ impl DeskApp {
                 } else {
                     g.asked = Some(Instant::now());
                     let people: Vec<String> = g.members.iter()
-                        .map(|m| format!("[{},{}]", js_string(&m.1), js_string(&m.2)))
+                        .map(|m| format!("[{},{}]", js_string(page_name(m)), js_string(&m.2)))
                         .collect();
                     script = Some(format!(
                         "window.__smsDeskStartGroup&&window.__smsDeskStartGroup([{}],{})",
@@ -406,6 +411,8 @@ mod tests {
     #[test]
     fn group_people_are_picked_and_dropped() {
         let ann = (String::new(), "Ann".to_owned(), "555".to_owned());
+        assert_eq!(page_name(&ann), "Ann");
+        assert_eq!(page_name(&(String::new(), "555".to_owned(), "555".to_owned())), "");
         let mut members = Vec::new();
         toggle(&mut members, ann.clone());
         assert_eq!(members.len(), 1);

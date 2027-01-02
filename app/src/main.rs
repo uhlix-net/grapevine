@@ -219,7 +219,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
             box.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
         } else return fail((name || number) + ' was not found on the page');
         if (!await until(() => chips() > before)) {
-          if (target) realClick(target);
+          // Only while the row is still there: choosing it twice would take the person out.
+          if (target && target.isConnected && chips() === before) realClick(target);
           if (!await until(() => chips() > before)) return fail((name || number) + " couldn't be added");
         }
       }
@@ -230,11 +231,9 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       }
       const next = await until(() => document.querySelector('button[data-e2e-next-button]'));
       if (!next) return fail('the Next button was not found');
+      // Once only: a second press could make a second group. The phone can be slow.
       next.click();
-      if (!await until(() => convId())) {
-        realClick(next);
-        if (!await until(() => convId())) return fail("the group didn't open");
-      }
+      if (!await until(() => convId(), 300)) return fail("the group didn't open; check your chats before trying again");
       post('ok|' + convId() + '|' + (named ? '1' : '0'));
     } catch (e) { fail(String((e && e.message) || e)); }
   };
@@ -881,7 +880,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           return 'unconfirmed';
         };
         const target = photoTarget(root);
-        if (nativeClick) {
+        if (nativeClick || (window.__grapevineLinuxClick && target?.button.closest('mw-message-send-button'))) {
           if (!target) continue;
           const {button, x, y} = target;
           const attachment = photoDraft(root);
@@ -1063,18 +1062,28 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       // Where Google ignores scripted input and the app can click for real (macOS): one
       // click and no retries, so a message is never sent twice.
       const needsReal = b => b && window.__grapevineLinuxClick && b.closest('mw-message-send-button');
+      // One real click. On Linux, if it provably never reached the button (and the text is
+      // still in the box), the scripted ways below are tried as before.
+      const linux = !window.__grapevineNativeClick;
+      let noClick = false;
       if (window.__grapevineNativeClick || needsReal(btns[0])) {
         const button = btns[0];
         if (!button) return post(false, 'no Send button was found');
         const r = button.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
         const at = document.elementFromPoint(x, y);
-        if (!at || !button.contains(at)) return post(false, 'the Send button is covered on the page');
+        const covered = !at || !button.contains(at);
+        if (covered && !linux) return post(false, 'the Send button is covered on the page');
         let arrived = 'no click arrived';
-        button.addEventListener('click', e => { arrived = e.isTrusted ? 'a real click arrived' : 'a scripted click arrived'; },
-          { once: true, capture: true });
-        window.ipc.postMessage('click|' + x + ',' + y);
-        if (await waitSent(8000)) return post(true, '');
-        return post(false, 'unconfirmed, ' + arrived + '; check the Google draft before retrying');
+        if (!covered) {
+          const heard = e => { arrived = e.isTrusted ? 'a real click arrived' : 'a scripted click arrived'; };
+          button.addEventListener('click', heard, { once: true, capture: true });
+          window.ipc.postMessage('click|' + x + ',' + y);
+          const ok = await waitSent(linux ? 3000 : 8000);
+          button.removeEventListener('click', heard, true);
+          if (ok || (linux && arrived !== 'no click arrived' && await waitSent(5000))) return post(true, '');
+        }
+        noClick = linux && arrived === 'no click arrived' && !sent();
+        if (!noClick) return post(false, 'unconfirmed, ' + arrived + '; check the Google draft before retrying');
       }
       // 1. The box's Send button.
       if (btns[0] && await press(btns[0], 3000)) return post(true, '');

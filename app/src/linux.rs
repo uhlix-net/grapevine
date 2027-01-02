@@ -284,6 +284,10 @@ fn a_real_click_is_trusted_by_the_page() {
     let page = webkit2gtk::WebView::new();
     window.add(&page);
     window.show_all();
+    // As the app has it behind a native chat: mapped, but clipped to nothing.
+    page.window()
+        .unwrap()
+        .shape_combine_region(Some(&gtk::cairo::Region::create()), 0, 0);
     page.load_html(
         "<button style='position:fixed;left:0;top:0;width:200px;height:100px' \
          onclick=\"document.title=event.isTrusted?'trusted':'scripted'\">Send</button>",

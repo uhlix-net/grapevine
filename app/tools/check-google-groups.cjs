@@ -28,7 +28,7 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                 window.ipc = { postMessage: m => window.toApp(m) };
             }, html);
         };
-        const until = async test => { for (let i = 0; i < 100 && !test(); i++) await page.waitForTimeout(100); };
+        const until = async test => { for (let i = 0; i < 200 && !test(); i++) await page.waitForTimeout(100); };
 
         // Names: Google shows one above the first message of a run.
         const message = (id, name, text) => `<mws-message-wrapper data-e2e-message-id="${id}" data-e2e-message-outgoing="false" class="incoming">` +
@@ -54,6 +54,7 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                 const box = document.querySelector("[data-e2e-contact-input]");
                 let group = false, chosen = 0;
                 window.made = null;
+                window.presses = 0;
                 document.querySelector("#start").onclick = () => { group = true; };
                 box.oninput = () => {
                     const rows = document.querySelector("#rows");
@@ -69,8 +70,10 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
                             if (named) document.querySelector("#name").innerHTML = "<input data-e2e-group-name-input>";
                             document.querySelector("#next").innerHTML = "<button data-e2e-next-button>Next</button>";
                             document.querySelector("[data-e2e-next-button]").onclick = () => {
+                                presses++;
                                 made = { chosen, name: document.querySelector("[data-e2e-group-name-input]")?.value ?? null };
-                                history.pushState({}, "", "/web/conversations/g42");
+                                // The phone takes a while to make the group.
+                                setTimeout(() => history.pushState({}, "", "/web/conversations/g42"), 5000);
                             };
                         }
                     });
@@ -84,7 +87,13 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             await until(() => results.some(r => r.startsWith("group|")));
             assert.deepEqual(results.filter(r => r.startsWith("group|")), [`group|ok|g42|${named ? 1 : 0}`]);
             assert.deepEqual(await page.evaluate(() => made), { chosen: 2, name: named ? "Trail crew" : null });
+            assert.equal(await page.evaluate(() => presses), 1);
         }
+        // A typed number, whose row shows the contact's real name.
+        await start(true);
+        await page.evaluate(() => __smsDeskStartGroup([["", "+15550001"], ["Bob", "+15550002"]], ""));
+        await until(() => results.some(r => r.startsWith("group|")));
+        assert.deepEqual(results.filter(r => r.startsWith("group|")), ["group|ok|g42|0"]);
         await start(true);
         await page.evaluate(() => __smsDeskStartGroup([["Cat", "+15550009"]], ""));
         await until(() => results.some(r => r.startsWith("group|")));
@@ -111,6 +120,24 @@ const script = fs.readFileSync(path.join(__dirname, "../src/main.rs"), "utf8")
             assert.deepEqual(results.filter(r => r.startsWith("send|")), ["send|ok|"]);
             assert.deepEqual(await page.evaluate(() => sent), [["hello group", tag.startsWith("mw-")]]);
         }
+        // A real click that never lands: the scripted way still sends, once.
+        await open("conversations/abc", `<mws-message-compose><textarea></textarea><mw-message-send-button>
+            <button data-e2e-send-text-button style="width:80px;height:30px">SMS</button></mw-message-send-button></mws-message-compose>`);
+        await page.evaluate(() => {
+            window.__grapevineLinuxClick = true;
+            window.sent = [];
+            window.ipc = { postMessage: m => { if (!m.startsWith("click|")) window.toApp(m); } };
+            document.querySelector("button").onclick = () => {
+                const box = document.querySelector("textarea");
+                sent.push(box.value);
+                box.value = "";
+            };
+        });
+        await page.addScriptTag({ content: script });
+        await page.evaluate(() => __smsDeskSend("abc", "one to one"));
+        await until(() => results.some(r => r.startsWith("send|")));
+        assert.deepEqual(results.filter(r => r.startsWith("send|")), ["send|ok|"]);
+        assert.deepEqual(await page.evaluate(() => sent), ["one to one"]);
         console.log("Google group send on Linux: ok");
     } finally {
         await browser.close();

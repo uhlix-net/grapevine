@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn google_photos_keep_caption_and_message_key() {
-        let report = "c1|1|m\x1f0\x1fAnn\x1fHello\x1f9:45 AM\x1fPhoto\x1f\x1fkey\x1fYQ==\x1fYg==";
+        let report = "c1|1|m\x1f0\x1fAnn\x1fHello\x1f9:45 AM\x1fPhoto\x1f\x1fkey\x1f\x1fYQ==\x1fYg==";
         let chat = crate::combined::parse_google_messages(report).unwrap();
         let item = &chat.items[0];
         assert_eq!(item.text, "Hello");

@@ -58,6 +58,25 @@ impl ChatFilter {
     }
 }
 
+/// A question Google's page is asking, to be asked by the app instead.
+pub struct GooglePrompt {
+    pub title: String,
+    pub text: String,
+    pub buttons: Vec<String>,
+    /// Each checkbox's label and whether it is ticked.
+    pub checks: Vec<(String, bool)>,
+}
+
+pub fn parse_google_prompt(body: &str) -> Option<GooglePrompt> {
+    let cut = |s: &str| s.chars().take(600).collect::<String>();
+    let mut parts = body.split('\x1e');
+    let title = cut(parts.next()?);
+    let text = cut(parts.next()?);
+    let buttons: Vec<String> = parts.next()?.split('\x1f').filter(|b| !b.is_empty()).take(4).map(cut).collect();
+    let checks = parts.take(6).filter_map(|c| c.split_once('\x1f')).map(|(label, on)| (cut(label), on == "1")).collect();
+    (!buttons.is_empty()).then_some(GooglePrompt { title, text, buttons, checks })
+}
+
 /// Reads the page's report: records split by \x1e, fields by \x1f (id, name, snippet, time, unread).
 pub fn parse_google_report(body: &str) -> Vec<GoogleChat> {
     body.split('\x1e')
@@ -96,6 +115,8 @@ pub struct GoogleItem {
     pub quote: String,
     /// How the page names this message, so a reply can find it again after more arrive.
     pub key: String,
+    /// Emoji reactions to it, with how many people chose each.
+    pub reactions: Vec<(String, u32)>,
 }
 
 /// The conversation open on the page.
@@ -108,7 +129,8 @@ pub struct GoogleConv {
 }
 
 /// Reads "<id>|<found>|<records>": records split by \x1e, fields by \x1f (kind, sent, sender,
-/// text, time, media (sent is "0" or "1", with p, s, d or r for the status), and then optionally the quoted message and the message's key, followed by JPEG thumbnails).
+/// text, time, media (sent is "0" or "1", with p, s, d or r for the status), and then optionally the quoted message and the message's key and
+/// its reactions ("emoji=count,..."), followed by JPEG thumbnails).
 pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
     let mut parts = body.splitn(3, '|');
     let id = parts.next()?;
@@ -118,7 +140,7 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
         return None;
     }
     let mut remaining = 32;
-    let items = rest
+    let mut items: Vec<GoogleItem> = rest
         .split('\x1e')
         .filter_map(|rec| {
             let f: Vec<&str> = rec.split('\x1f').collect();
@@ -140,7 +162,7 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
                 text: f[3].trim().to_owned(),
                 time: f[4].trim().to_owned(),
                 photos: if f[0] == "m" && f[5] == "Photo" {
-                    let photos: Vec<_> = f.iter().skip(8).filter(|s| !s.is_empty() && s.len() <= 262144)
+                    let photos: Vec<_> = f.iter().skip(9).filter(|s| !s.is_empty() && s.len() <= 262144)
                         .take(remaining.min(8)).map(|s| crate::photo::Photo::new(s.as_bytes())).collect();
                     remaining -= photos.len();
                     photos
@@ -148,11 +170,34 @@ pub fn parse_google_messages(body: &str) -> Option<GoogleConv> {
                 media: f[5].trim().to_owned(),
                 quote: f.get(6).map(|q| q.trim().to_owned()).unwrap_or_default(),
                 key: f.get(7).map(|k| k.trim().to_owned()).filter(|k| safe_key(k)).unwrap_or_default(),
+                reactions: f.get(8).map(|r| parse_reactions(r)).unwrap_or_default(),
             };
             (matches!(f[0], "d" | "m") && !(item.text.is_empty() && item.media.is_empty())).then_some(item)
         })
         .collect();
+    // Google names the sender on the first of a run only; each message is to carry it.
+    let mut last = String::new();
+    for item in &mut items {
+        if item.outgoing || item.divider {
+            last.clear();
+        } else if item.sender.is_empty() {
+            item.sender.clone_from(&last);
+        } else {
+            last.clone_from(&item.sender);
+        }
+    }
     Some(GoogleConv { id: id.to_owned(), found, items })
+}
+
+fn parse_reactions(field: &str) -> Vec<(String, u32)> {
+    field
+        .split(',')
+        .filter_map(|one| {
+            let (emoji, count) = one.split_once('=')?;
+            (!emoji.is_empty() && emoji.len() <= 40).then(|| (emoji.to_owned(), count.parse().unwrap_or(1)))
+        })
+        .take(12)
+        .collect()
 }
 
 /// Google's conversation ids are plain letters, digits, '-' and '_'; anything else is refused
@@ -341,14 +386,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_senders_run_of_group_messages_all_carry_the_name() {
+        let m = |sent: &str, who: &str| format!("m\x1f{sent}\x1f{who}\x1fhi\x1f\x1f");
+        let body = format!("17|1|{}", [m("0", "Ann"), m("0", ""), m("1", ""), m("0", ""), m("0", "Bob"), m("0", "")].join("\x1e"));
+        let names: Vec<String> = parse_google_messages(&body).unwrap().items.into_iter().map(|i| i.sender).collect();
+        assert_eq!(names, ["Ann", "Ann", "", "", "Bob", "Bob"]);
+    }
+
+    #[test]
     fn google_status_comes_with_the_sent_field() {
         let body = "c1|1|m\x1f1r\x1f\x1fa\x1f9:00 AM\x1f\x1f\x1fk1\x1em\x1f1d\x1f\x1fb\x1f\x1f\x1e\
-                    m\x1f1s\x1f\x1fc\x1f\x1f\x1em\x1f1\x1f\x1fd\x1f\x1f\x1em\x1f0\x1f\x1fe\x1f\x1f\x1em\x1f1r\x1f\x1f\x1f\x1fPhoto\x1f\x1fk6\x1fAAAA";
+                    m\x1f1s\x1f\x1fc\x1f\x1f\x1em\x1f1\x1f\x1fd\x1f\x1f\x1em\x1f0\x1f\x1fe\x1f\x1f\x1em\x1f1r\x1f\x1f\x1f\x1fPhoto\x1f\x1fk6\x1f\u{1F44D}=2,x\x1fAAAA";
         let c = parse_google_messages(body).unwrap();
         let got: Vec<_> = c.items.iter().map(|i| (i.outgoing, i.status)).collect();
         use signal::Status::*;
         assert_eq!(got, [(true, Read), (true, Delivered), (true, Sent), (true, None), (false, None), (true, Read)]);
         assert_eq!((c.items[5].key.as_str(), c.items[5].photos.len()), ("k6", 1));
+        assert_eq!(c.items[5].reactions, [("\u{1F44D}".to_owned(), 2)]);
     }
 
     fn now() -> DateTime<Local> {
@@ -469,6 +523,15 @@ mod tests {
         assert!(chats[0].unread && !chats[1].unread);
         assert!(safe_id("abc-123_X"));
         assert!(!safe_id("a'b") && !safe_id(""));
+    }
+
+    #[test]
+    fn prompt_report() {
+        let q = parse_google_prompt("Block?\x1eNo more messages.\x1eCancel\x1fOK\x1eReport spam\x1f1").unwrap();
+        assert_eq!((q.title.as_str(), q.text.as_str()), ("Block?", "No more messages."));
+        assert_eq!(q.buttons, ["Cancel", "OK"]);
+        assert_eq!(q.checks, [("Report spam".to_owned(), true)]);
+        assert!(parse_google_prompt("Block?\x1etext\x1e").is_none());
     }
 
     #[test]

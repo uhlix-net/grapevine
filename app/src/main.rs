@@ -182,6 +182,61 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       done('');
     } catch (e) { done(''); }
   };
+  // A new group: Google's "Start group" button, each person found again by name and number,
+  // the name, then Next. Reports 'group|ok|<chat id>|<1 if the name was taken>' or
+  // 'group|fail|<why>'. Nothing is sent to anyone.
+  const chips = () => document.querySelectorAll('[data-e2e-input-contact] .contact-chip, mw-contact-chips-input .contact-chip').length;
+  const realClick = el => {
+    el.scrollIntoView({ block: 'nearest' });
+    const r = el.getBoundingClientRect();
+    window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+  };
+  const until = async (test, n = 30) => { for (let i = 0; i < n; i++) { const v = test(); if (v) return v; await sleep(100); } return null; };
+  window.__smsDeskStartGroup = async (people, groupName) => {
+    const post = text => { if (window.ipc) window.ipc.postMessage('group|' + text); };
+    const fail = why => post('fail|' + clean(why));
+    try {
+      if (!onNew()) return fail('the new chat screen is not open on the page');
+      const start = [...document.querySelectorAll('button, a, [role="button"]')]
+        .find(b => /(start|new|create) (a )?group/i.test(btnLabel(b) + ' ' + clean(b.textContent)));
+      if (!start) return fail('the Start group button was not found');
+      start.click();
+      await sleep(400);
+      const digits = s => s.replace(/\D/g, '');
+      for (const [name, number] of people) {
+        const box = searchBox();
+        if (!box) return fail('the search box was not found');
+        const before = chips();
+        typeInto(box, number || name);
+        const row = await until(() => contactRows().find(r => {
+          const c = contactOf(r);
+          return number ? digits(c[1] || c[0]).endsWith(digits(number)) && (!name || c[0] === name || !c[1]) : c[0] === name;
+        }));
+        const target = row && (row.querySelector('button, a, [role="button"], [role="option"]') || row);
+        if (target) target.click();
+        else if (!name && number) {
+          for (const t of ['keydown', 'keypress', 'keyup'])
+            box.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        } else return fail((name || number) + ' was not found on the page');
+        if (!await until(() => chips() > before)) {
+          // Only while the row is still there: choosing it twice would take the person out.
+          if (target && target.isConnected && chips() === before) realClick(target);
+          if (!await until(() => chips() > before)) return fail((name || number) + " couldn't be added");
+        }
+      }
+      let named = false;
+      if (groupName) {
+        const field = await until(() => document.querySelector('input[data-e2e-group-name-input]'), 20);
+        if (field) { typeInto(field, groupName); named = true; await sleep(200); }
+      }
+      const next = await until(() => document.querySelector('button[data-e2e-next-button]'));
+      if (!next) return fail('the Next button was not found');
+      // Once only: a second press could make a second group. The phone can be slow.
+      next.click();
+      if (!await until(() => convId(), 300)) return fail("the group didn't open; check your chats before trying again");
+      post('ok|' + convId() + '|' + (named ? '1' : '0'));
+    } catch (e) { fail(String((e && e.message) || e)); }
+  };
   window.__smsDeskLeaveNew = () => {
     if (!onNew()) return;
     const back = returnTo && anchorFor(returnTo);
@@ -316,6 +371,79 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     }
     post('unarchived', id);
   });
+  // Google's questions (Block & report...) are asked by the app: the dialog is read out as
+  // 'dialog|<title>\x1e<text>\x1e<button>\x1f...\x1e<checkbox>\x1f<1|0>...' and answered here.
+  let answer = null;
+  window.__smsDeskAnswer = (choice, checked) => { if (answer) answer({ choice, checked }); };
+  // Null when it holds something the app can't offer, so the page has to be shown.
+  const readDialog = d => {
+    if (d.querySelector('input:not([type="checkbox"]), textarea, select, mat-radio-button, [role="radio"]')) return null;
+    const boxes = [...d.querySelectorAll('mat-checkbox, mat-slide-toggle, input[type="checkbox"], [role="checkbox"], [role="switch"]')]
+      .filter((e, _, all) => !all.some(o => o !== e && o.contains(e)));
+    const checks = boxes.map(host => {
+      const input = host.matches('input, [role="checkbox"], [role="switch"]') ? host : host.querySelector('input, [role="checkbox"], [role="switch"]');
+      const holder = host.closest('label') || (input && input.labels && input.labels[0]);
+      const label = itemText(host) || (holder ? itemText(holder) : '') || btnLabel(input || host);
+      return { input, holder, label, checked: !!input && (input.checked === true || input.getAttribute('aria-checked') === 'true') };
+    });
+    const buttons = [...d.querySelectorAll('button, [role="button"]')]
+      .filter(b => !boxes.some(x => x.contains(b)))
+      .map(el => ({ el, label: itemText(el) || btnLabel(el) })).filter(b => b.label);
+    if (!buttons.length || buttons.length > 4 || checks.some(c => !c.input || !c.label)) return null;
+    const head = d.querySelector('[mat-dialog-title], .mat-mdc-dialog-title, h1, h2, h3');
+    const skip = [head, ...boxes, ...checks.map(c => c.holder), ...buttons.map(b => b.el)].filter(Boolean);
+    const words = [];
+    const walker = document.createTreeWalker(d, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode())
+      if (!skip.some(e => e.contains(n)) && !n.parentElement.closest('mat-icon, style, [aria-hidden="true"]')) words.push(n.textContent);
+    return { title: head ? itemText(head) : '', text: clean(words.join(' ')), buttons, checks };
+  };
+  const closed = async (d, tries) => {
+    for (let i = 0; i < tries && d.isConnected; i++) await sleep(100);
+    return !d.isConnected;
+  };
+  // Tag and attribute names only: no names, numbers or messages.
+  const dialogLayout = d => {
+    const out = [d, ...d.querySelectorAll('*')].slice(0, 300).map(e => e.tagName.toLowerCase() + ' [' + e.getAttributeNames().join(' ') + ']');
+    if (window.ipc) window.ipc.postMessage('dialoglayout|' + out.join('\n'));
+  };
+  // Puts one dialog's question to the person and carries out their answer. Returns 'cancelled',
+  // 'answered', or 'page' when it has to be answered on Google's own page instead.
+  const relay = async d => {
+    let q = null;
+    for (let i = 0; i < 15 && !(q = readDialog(d)); i++) await sleep(100);
+    if (!q) return 'page';
+    window.ipc.postMessage('dialog|' + [q.title, q.text, q.buttons.map(b => b.label).join('\x1f'),
+      ...q.checks.map(c => c.label + '\x1f' + (c.checked ? '1' : '0'))].map(s => s.replace(/[\x1e\r\n]/g, ' ')).join('\x1e'));
+    const given = await new Promise(resolve => {
+      const watch = setInterval(() => { if (!d.isConnected) { clearInterval(watch); resolve(null); } }, 200);
+      answer = a => { clearInterval(watch); resolve(a); };
+    });
+    answer = null;
+    if (!given) return 'answered';
+    const cancel = given.choice < 0 || /^(cancel|no|close|not now)$/i.test(q.buttons[given.choice]?.label || '');
+    if (!cancel) q.checks.forEach((c, i) => {
+      const now = c.input.checked === true || c.input.getAttribute('aria-checked') === 'true';
+      if (now !== !!given.checked[i]) c.input.click();
+    });
+    const button = given.choice < 0
+      ? q.buttons.find(b => /^(cancel|no|close|not now)$/i.test(b.label))?.el
+      : q.buttons[given.choice]?.el;
+    if (button) button.click();
+    else {
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      const bd = document.querySelector('.cdk-overlay-backdrop'); if (bd) bd.click();
+    }
+    if (!await closed(d, 20)) {
+      if (!button) return 'page';
+      // One real click, where the app can give one.
+      button.scrollIntoView({ block: 'nearest' });
+      const r = button.getBoundingClientRect();
+      window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      if (!await closed(d, 20)) return 'page';
+    }
+    return cancel ? 'cancelled' : 'answered';
+  };
   window.__smsDeskAction = async (id, act) => {
     const post = (ok, text) => report(ok ? 'ok' : 'fail', act, text);
     try {
@@ -363,8 +491,18 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (removes && !(await gone())) return post(false, 'Google did not act on it');
         return post(true, label);
       }
-      report('ask', act, label);
-      while (asked.isConnected) await sleep(200);
+      // One question, or a few in a row.
+      for (let step = 0; asked && step < 3; step++) {
+        const outcome = await relay(asked);
+        if (outcome === 'page') {
+          dialogLayout(asked);
+          report('ask', act, label);
+          while (asked.isConnected) await sleep(200);
+        } else if (outcome === 'cancelled') return report('cancelled', act, label);
+        before.add(asked);
+        asked = null;
+        for (let i = 0; i < 8 && !asked; i++) { await sleep(75); asked = dialogs().find(d => !before.has(d) && d.isConnected); }
+      }
       report(!removes || await gone() ? 'done' : 'kept', act, label);
     } catch (e) { post(false, String((e && e.message) || e)); }
   };
@@ -475,6 +613,24 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
     return k.replace(/[^A-Za-z0-9_:.-]/g, '').slice(0, 100);
   };
   const wrappers = () => { const l = msgList(); return l ? [...l.querySelectorAll('mws-message-wrapper')] : []; };
+  // The reactions on a message, as 'emoji=count,...'. Google animates its usual reactions, so
+  // their badges hold no emoji: the page's screen-reader text names them ("Ann reacted with like.").
+  const REACTION_WORDS = { like: '\u{1F44D}', love: '\u2764\uFE0F', laugh: '\u{1F602}', surprised: '\u{1F62E}',
+    sad: '\u{1F622}', angry: '\u{1F621}', dislike: '\u{1F44E}', questioning: '\u{1F914}' };
+  const pictograph = s => /^[^a-z0-9 ,=]*\p{Extended_Pictographic}[^a-z0-9 ,=]*$/iu.test(s || '') ? s : '';
+  const reactionsOf = w => {
+    const badges = [...w.querySelectorAll('mw-message-reactions-display [data-e2e-reaction]')];
+    if (!badges.length) return '';
+    const said = [...new Set([w, ...w.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label') || ''))].join(' ');
+    const words = [...said.matchAll(/ reacted with ([^.]{1,16})\./g)].map(m => m[1].trim());
+    return badges.map((b, i) => {
+      const e = b.querySelector('[data-e2e-reaction-emoji]');
+      const shown = e ? pictograph(clean(e.textContent)) || pictograph(e.querySelector('img')?.getAttribute('alt')) : '';
+      const emoji = shown || REACTION_WORDS[words[i]] || pictograph(words[i]) || '\u2754';
+      const count = parseInt(b.querySelector('.msg-reactions-badge-count')?.textContent, 10) || 1;
+      return emoji + '=' + count;
+    }).join(',');
+  };
   const readConv = () => {
     const id = convId();
     if (!id) return '';
@@ -513,7 +669,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         const b = (textEl || w.querySelector('mws-message-part-content') || w).getBoundingClientRect();
         outgoing = b.width > 0 && b.left + b.width / 2 > mid;
       }
-      const sender = pick(w, ['.sender-name', '[data-e2e-sender-name]', 'mws-message-sender', '[class*="sender-name"]']);
+      const sender = outgoing ? '' : pick(w, ['.participant-display-name-text', '.sender-name', '[data-e2e-sender-name]', 'mws-message-sender', '[class*="sender-name"]']);
       let time = pick(w, ['mws-relative-timestamp', '.timestamp', '[data-e2e-message-timestamp]']);
       if (!time) {
         for (const e of [w, ...w.querySelectorAll('[aria-label]')]) {
@@ -527,7 +683,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
         if (text === clean(time)) text = '';
       }
       if (!text && !media) return;
-      out.push(['m', outgoing ? '1' + statusOf(w) : '0', sender, text, clean(time), media, quote, msgKey(w), ...photos].join('\x1f'));
+      out.push(['m', outgoing ? '1' + statusOf(w) : '0', sender, text, clean(time), media, quote, msgKey(w), reactionsOf(w), ...photos].join('\x1f'));
     });
     return id + '|1|' + out.reverse().join('\x1e');
   };
@@ -724,7 +880,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           return 'unconfirmed';
         };
         const target = photoTarget(root);
-        if (nativeClick) {
+        if (nativeClick || (window.__grapevineLinuxClick && target?.button.closest('mw-message-send-button'))) {
           if (!target) continue;
           const {button, x, y} = target;
           const attachment = photoDraft(root);
@@ -746,7 +902,8 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
           pendingPhoto = pending;
           window.addEventListener('click', guard, true);
           setTimeout(pending.cancel, 2000);
-          if (!window.__grapevineNativeClick) return 'at:' + x + ',' + y;
+          if (!window.__grapevineNativeClick && !(window.__grapevineLinuxClick && target.button.closest('mw-message-send-button')))
+            return 'at:' + x + ',' + y;
           window.ipc.postMessage('click|' + x + ',' + y);
           for (let k = 0; k < 15 && !pending.clicked; k++) await sleep(100);
           const result = await window.__smsDeskPhotoResult(token);
@@ -904,18 +1061,29 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       };
       // Where Google ignores scripted input and the app can click for real (macOS): one
       // click and no retries, so a message is never sent twice.
-      if (window.__grapevineNativeClick) {
+      const needsReal = b => b && window.__grapevineLinuxClick && b.closest('mw-message-send-button');
+      // One real click. On Linux, if it provably never reached the button (and the text is
+      // still in the box), the scripted ways below are tried as before.
+      const linux = !window.__grapevineNativeClick;
+      let noClick = false;
+      if (window.__grapevineNativeClick || needsReal(btns[0])) {
         const button = btns[0];
         if (!button) return post(false, 'no Send button was found');
         const r = button.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
         const at = document.elementFromPoint(x, y);
-        if (!at || !button.contains(at)) return post(false, 'the Send button is covered on the page');
+        const covered = !at || !button.contains(at);
+        if (covered && !linux) return post(false, 'the Send button is covered on the page');
         let arrived = 'no click arrived';
-        button.addEventListener('click', e => { arrived = e.isTrusted ? 'a real click arrived' : 'a scripted click arrived'; },
-          { once: true, capture: true });
-        window.ipc.postMessage('click|' + x + ',' + y);
-        if (await waitSent(8000)) return post(true, '');
-        return post(false, 'unconfirmed, ' + arrived + '; check the Google draft before retrying');
+        if (!covered) {
+          const heard = e => { arrived = e.isTrusted ? 'a real click arrived' : 'a scripted click arrived'; };
+          button.addEventListener('click', heard, { once: true, capture: true });
+          window.ipc.postMessage('click|' + x + ',' + y);
+          const ok = await waitSent(linux ? 3000 : 8000);
+          button.removeEventListener('click', heard, true);
+          if (ok || (linux && arrived !== 'no click arrived' && await waitSent(5000))) return post(true, '');
+        }
+        noClick = linux && arrived === 'no click arrived' && !sent();
+        if (!noClick) return post(false, 'unconfirmed, ' + arrived + '; check the Google draft before retrying');
       }
       // 1. The box's Send button.
       if (btns[0] && await press(btns[0], 3000)) return post(true, '');
@@ -938,6 +1106,82 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       post(false, "the page didn't send it; tried " + (tried.join(', ') || 'nothing (no Send button)') +
         '; box ' + (isArea ? 'textarea' : 'editable') + (kind ? ' "' + kind + '"' : '') + ', text put by ' + putBy);
     } catch (e) { post(false, String((e && e.message) || e)); }
+  };
+  // The page shows a message's buttons while the pointer is on it: point at the message
+  // and everything it sits in, from the inside out.
+  const pointAt = (w, target) => {
+    const r = target.getBoundingClientRect();
+    const at = { bubbles: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    for (let e = target; e && e !== w.parentElement; e = e.parentElement)
+      for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'])
+        e.dispatchEvent(new MouseEvent(t, { ...at, bubbles: !t.endsWith('enter') }));
+  };
+  // Adds (or, if already chosen, takes back) a reaction through the page's own control.
+  // Only the message with exactly this key will do. Reports 'react|ok|' or 'react|fail|<why>'.
+  window.__smsDeskReact = async (id, key, emoji) => {
+    const post = why => { if (window.ipc) window.ipc.postMessage('react|' + (why ? 'fail|' + clean(why) : 'ok|')); };
+    const picker = () => document.querySelector('[data-e2e-message-reactions-selector]');
+    const close = () => {
+      if (!picker()) return;
+      picker().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      const bd = document.querySelector('.cdk-overlay-backdrop'); if (bd) bd.click();
+      else if (picker()) document.body.click();
+    };
+    const find = () => {
+      const found = convId() === id && key ? wrappers().filter(x => msgKey(x) === key) : [];
+      return found.length === 1 ? found[0] : null;
+    };
+    const until = async (get, tries) => {
+      for (let i = 0; i < tries; i++) { const v = get(); if (v) return v; await sleep(100); }
+      return null;
+    };
+    const plain = s => (s || '').replace(/\uFE0F/g, '');
+    try {
+      const w = find();
+      if (!w) return post('the message is no longer on the page');
+      close();
+      w.scrollIntoView({ block: 'center' });
+      await sleep(120);
+      const target = w.querySelector('mws-message-part-content, .text-msg-content, mws-text-message-part') || w;
+      const MENU = '[data-e2e-message-reactions-menu]';
+      const opener = await until(() => {
+        pointAt(w, target);
+        const box = w.getBoundingClientRect();
+        return w.querySelector(MENU) || [...document.querySelectorAll(MENU)].find(b => {
+          const r = b.getBoundingClientRect(), y = r.top + r.height / 2;
+          return r.height > 0 && y > box.top && y < box.bottom;
+        });
+      }, 12);
+      if (!opener) {
+        const seen = [...new Set([...w.querySelectorAll('button, [role="button"]')]
+          .map(b => clean(b.getAttribute('aria-label') || itemText(b) || '').slice(0, 30)).filter(Boolean))].slice(0, 6).join(', ');
+        return post('no reaction button was found on that message (buttons seen: ' + (seen || 'none') + ')');
+      }
+      opener.click();
+      if (!await until(picker, 20)) return post("Google's reaction list didn't open");
+      const choices = [...picker().querySelectorAll('[data-e2e-message-reaction]')];
+      const choice = choices.find(b => plain(b.getAttribute('data-e2e-message-reaction')) === plain(emoji));
+      if (!choice) {
+        const offered = choices.map(b => b.getAttribute('data-e2e-message-reaction')).join(' ');
+        close();
+        return post('Google does not offer ' + emoji + ' here (offered: ' + (offered || 'none') + ')');
+      }
+      if (find() !== w) { close(); return post('the chat changed before the reaction was sent'); }
+      const before = reactionsOf(w);
+      const changed = () => { const now = find(); return now && reactionsOf(now) !== before; };
+      const pressed = choice.getAttribute('aria-pressed');
+      choice.click();
+      // Google took the click if the list closed, the choice flipped or the badges changed.
+      const taken = () => !picker() || !choice.isConnected || choice.getAttribute('aria-pressed') !== pressed || changed();
+      // Otherwise one real click. Only then: a second click on a taken choice would undo it.
+      if (!await until(taken, 60) && window.ipc) {
+        const r = choice.getBoundingClientRect();
+        window.ipc.postMessage('newclick|' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2));
+      }
+      const done = await until(changed, 50);
+      close();
+      post(done ? '' : "Google didn't show the reaction");
+    } catch (e) { close(); post(String((e && e.message) || e)); }
   };
   // Replies to one message: finds it (by its key, else the nth message from the end, checked
   // against the start of its text), opens the page's own Reply for it, then sends as usual.
@@ -973,13 +1217,7 @@ pub const STATUS_SCRIPT: &str = r#"(() => {
       const target = w.querySelector('mws-message-part-content, .text-msg-content, mws-text-message-part') || w;
       // The page shows a message's buttons while the pointer is on it: point at the message
       // and everything it sits in, from the inside out.
-      const hover = () => {
-        const r = target.getBoundingClientRect();
-        const at = { bubbles: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-        for (let e = target; e && e !== w.parentElement; e = e.parentElement)
-          for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'])
-            e.dispatchEvent(new MouseEvent(t, { ...at, bubbles: !t.endsWith('enter') }));
-      };
+      const hover = () => pointAt(w, target);
       hover();
       await sleep(250);
       const REPLY = editing ? /^edit( message)?$/i : /\breply\b/i;

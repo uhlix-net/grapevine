@@ -2,7 +2,7 @@
 # (and AlmaLinux / Rocky Linux / Oracle Linux 9). Used by packaging/linux/build-rpm.sh.
 [package]
 name = "grapevine"
-version = "0.5.1"
+version = "0.5.2-rc3"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -11,6 +11,8 @@ name = "grapevine"
 path = "../../../src/main.rs"
 
 [features]
+# Linux: the test that needs an X display (see src/linux.rs).
+click-test = []
 default = ["webkit40"]
 webkit40 = []
 # Test builds only: lets GRAPEVINE_UPDATE_FEED point the updater at a local feed.

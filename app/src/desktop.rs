@@ -48,6 +48,8 @@ const EMOJI: &[(&str, &str)] = &[
 
 /// One tap reactions on a Signal message.
 const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"];
+/// The ones Google Messages offers.
+const GOOGLE_REACTIONS: &[&str] = &["👍", "❤️", "😂", "😮", "😢", "😡"];
 
 #[cfg(any(windows, target_os = "macos"))]
 fn web_bounds(px: [i32; 4]) -> wry::Rect {
@@ -93,6 +95,8 @@ struct PageAction {
     /// Where the person was, to return there once Google's question is answered.
     back: View,
     asking: bool,
+    /// Google's question, while the app is asking it.
+    prompt: Option<combined::GooglePrompt>,
 }
 
 fn bold() -> FontFamily {
@@ -127,6 +131,10 @@ struct Shared {
     new_in_open: bool,
     /// How the last chat-menu action on the page went: (worked, action, menu text or reason).
     action_result: Option<(String, String, String)>,
+    /// A question that action raised, for the app to ask.
+    action_prompt: Option<combined::GooglePrompt>,
+    /// Why the last Google reaction wasn't added.
+    react_failed: Option<String>,
     /// Google's archived chats, as last read from the page.
     google_archived: Option<Vec<GoogleChat>>,
     /// Why the last reading failed.
@@ -139,6 +147,8 @@ struct Shared {
     new_chat: Option<String>,
     /// Where the page wants a real click to start it.
     new_chat_click: Option<(f64, f64)>,
+    /// How starting a Google group went: its chat id and whether the name was taken, or why not.
+    new_group: Option<Result<(String, bool), String>>,
     /// Whether the last reading of them worked, until the app has seen it.
     archive_result: Option<bool>,
     /// The page has hidden its own chat list (or has none to hide) since it last loaded.
@@ -150,7 +160,7 @@ struct Shared {
     /// How the last text sent through the page went: (worked, reason when it didn't).
     send_result: Option<(bool, String)>,
     /// Where the page asks for a real click (CSS pixels), while sending.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     click_at: Option<(f64, f64)>,
     photo_result: Option<(u64, bool, String)>,
     /// A full-size picture the page sent back: (viewer token, base64).
@@ -447,6 +457,7 @@ impl DeskApp {
             picker = Some(Picker::Contacts {
                 source: if sample_google { Source::Messages } else { Source::Signal },
                 query: String::new(), asked: Instant::now(), opened: Instant::now(), starting: false,
+                                group: None,
             });
         }
         if link_check {
@@ -593,6 +604,11 @@ impl DeskApp {
                     s.new_chat = Some(rest.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
                 }
                 c_ipc.request_repaint();
+            } else if let Some(rest) = body.strip_prefix("group|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.new_group = Some(newchat::parse_group_result(rest));
+                }
+                c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("archiveopen|") {
                 let (state, detail) = rest.split_once('|').unwrap_or((rest, ""));
                 if let Ok(mut s) = s_ipc.lock() {
@@ -643,7 +659,7 @@ impl DeskApp {
                     c_ipc.request_repaint();
                 }
             } else if let Some(_at) = body.strip_prefix("click|") {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some((x, y)) = _at.split_once(',') {
                     if let (Ok(x), Ok(y), Ok(mut s)) = (x.parse(), y.parse(), s_ipc.lock()) {
                         s.click_at = Some((x, y));
@@ -669,6 +685,18 @@ impl DeskApp {
                         s.google_archived = Some(combined::parse_google_report(rows));
                     }
                     s.archive_result = Some(state == "ok");
+                }
+                c_ipc.request_repaint();
+            } else if let Some(why) = body.strip_prefix("react|fail|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.react_failed = Some(why.chars().take(160).collect());
+                }
+                c_ipc.request_repaint();
+            } else if let Some(layout) = body.strip_prefix("dialoglayout|") {
+                let _ = std::fs::write(crate::app_folder().join("dialog-layout.txt"), layout);
+            } else if let Some(rest) = body.strip_prefix("dialog|") {
+                if let Ok(mut s) = s_ipc.lock() {
+                    s.action_prompt = combined::parse_google_prompt(rest);
                 }
                 c_ipc.request_repaint();
             } else if let Some(rest) = body.strip_prefix("action|") {
@@ -711,7 +739,7 @@ impl DeskApp {
         };
         #[cfg(target_os = "linux")]
         let result = WebView::new(frame, px, crate::data_dir(self.screenshot.is_some()), &start_url,
-            dark, STATUS_SCRIPT, ipc, load, title_changed);
+            dark, &format!("window.__grapevineLinuxClick = true;\n{STATUS_SCRIPT}"), ipc, load, title_changed);
         #[cfg(any(windows, target_os = "macos"))]
         let result = {
             #[cfg(windows)]
@@ -1210,10 +1238,11 @@ impl DeskApp {
                     return;
                 }
                 let Some(wv) = &self.webview else { return };
+                self.shared.lock().unwrap().new_chat_click = None;
                 let _ = wv.evaluate_script(&format!("window.__smsDeskAction&&window.__smsDeskAction('{key}','{act}')"));
                 // The page works out of sight; it is shown only if Google asks a question.
                 self.google_action = Some(PageAction {
-                    key, act, started: Instant::now(), back: self.view.clone(), asking: false,
+                    key, act, started: Instant::now(), back: self.view.clone(), asking: false, prompt: None,
                 });
                 self.notice(format!("{}…", google_action_words(act)));
             }
@@ -1246,9 +1275,12 @@ impl DeskApp {
         match state {
             "ask" => {
                 action.asking = true;
+                action.prompt = None;
                 self.google_action = Some(action);
                 self.show_web();
+                self.notice("Answer Google's question on its page.");
             }
+            "cancelled" => self.notice("Cancelled."),
             // Google's question was answered: the chat went ("done") or stayed ("kept").
             "done" | "kept" => {
                 if self.view == View::Web {
@@ -1258,6 +1290,13 @@ impl DeskApp {
                     } else {
                         self.view = action.back;
                     }
+                } else if state == "kept" {
+                    self.notice("Google Messages still lists that chat. Check it in Google's page.");
+                } else {
+                    if removes && open_now {
+                        self.go_home();
+                    }
+                    self.notice(format!("Google Messages: {text}."));
                 }
             }
             "ok" => {
@@ -1278,6 +1317,43 @@ impl DeskApp {
                 ));
             }
             _ => self.notice(format!("Google Messages couldn't confirm that ({text}).")),
+        }
+    }
+
+    /// Asks what Google's page is asking, and passes the answer back to it.
+    fn google_question(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.google_action.as_mut() else { return };
+        let Some(prompt) = action.prompt.as_mut() else { return };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("google-question")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(if prompt.title.is_empty() { "Google Messages asks" } else { &prompt.title });
+            if !prompt.text.is_empty() {
+                ui.label(&prompt.text);
+            }
+            for (label, on) in &mut prompt.checks {
+                ui.checkbox(on, label.as_str());
+            }
+            ui.horizontal(|ui| {
+                for (i, label) in prompt.buttons.iter().enumerate() {
+                    if ui.button(label).clicked() {
+                        choice = Some(i as i32);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(-1);
+        }
+        let Some(choice) = choice else { return };
+        let checked: Vec<&str> = prompt.checks.iter().map(|(_, on)| if *on { "true" } else { "false" }).collect();
+        let script = format!("window.__smsDeskAnswer&&window.__smsDeskAnswer({choice},[{}])", checked.join(","));
+        action.prompt = None;
+        action.asking = false;
+        action.started = Instant::now();
+        self.shared.lock().unwrap().new_chat_click = None;
+        if let Some(wv) = &self.webview {
+            let _ = wv.evaluate_script(&script);
         }
     }
 
@@ -2112,8 +2188,8 @@ impl DeskApp {
                         let mark = (m.status != signal::Status::None
                             && (!time.is_empty() || messages.get(i+1).is_none_or(|n| !n.outgoing || n.status != m.status)))
                             .then_some(m.status);
-                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.text, m.reactions.len(), photo_layout(m), m.files.len(), &time, mark));
-                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, ready, ready, &previews)) {
+                        let place = egui::Id::unique(("s-bubble", self.compact, m.time_ms, &m.author, &m.sender, &m.text, &m.reactions, photo_layout(m), m.files.len(), &time, mark));
+                        match culled(ui, place, |ui| bubble(ui, m, pal, &time, mark, if ready { QUICK_REACTIONS } else { &[] }, ready, &previews)) {
                             Some(BubbleAction::Edit) => {
                                 self.editing = Some((key.to_owned(), m.time_ms, m.text.clone(), m.text.clone()));
                             }
@@ -2306,14 +2382,25 @@ impl DeskApp {
                             editable: it.outgoing && it.media.is_empty() && !it.key.is_empty(),
                             sender: if it.outgoing { String::new() } else { it.sender.clone() },
                             time_ms: i as u64,
+                            // Names the message for its popup and badges, which `i` can't.
+                            author: it.key.clone(),
+                            reactions: it.reactions.clone(),
                             quote,
                             ..Default::default()
                         };
                         let stamp = combined::google_stamp(&c.items, i);
                         let mark = (it.outgoing && it.status != signal::Status::None).then_some(it.status);
-                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m), mark));
-                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, mark, false, ready, &previews));
-                        if matches!(action, Some(BubbleAction::Edit)) {
+                        let place = egui::Id::unique(("g-bubble", self.compact, id, i, &it.key, &m.text, &it.quote, stamp, &it.sender, photo_layout(&m), mark, &m.reactions));
+                        let choices = if ready && !it.outgoing && !it.key.is_empty() { GOOGLE_REACTIONS } else { &[] };
+                        let action = culled(ui, place, |ui| bubble(ui, &m, pal, stamp, mark, choices, ready, &previews));
+                        if let Some(BubbleAction::React(emoji)) = &action {
+                            if let Some(wv) = &self.webview {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.__smsDeskReact&&window.__smsDeskReact({},{},{})",
+                                    js_string(id), js_string(&it.key), js_string(emoji)
+                                ));
+                            }
+                        } else if matches!(action, Some(BubbleAction::Edit)) {
                             open_page = true;
                             if let Some(wv) = &self.webview {
                                 let _ = wv.evaluate_script(&format!(
@@ -2343,7 +2430,7 @@ impl DeskApp {
                     }
                     if let Some((text, _)) = &self.google_sending {
                         let m = signal::Message { text: text.clone(), outgoing: true, time_ms: u64::MAX, ..Default::default() };
-                        bubble(ui, &m, pal, "Sending…", None, false, false, &previews);
+                        bubble(ui, &m, pal, "Sending…", None, &[], false, &previews);
                     }
                 });
             keep_bottom(ui, &chat);
@@ -3072,6 +3159,16 @@ impl eframe::App for DeskApp {
         self.fix_view();
 
         // How a chat-menu action on the Google page went.
+        let failed = self.shared.lock().unwrap().react_failed.take();
+        if let Some(why) = failed {
+            self.notice(format!("Couldn't react: {why}."));
+        }
+        // While Google's page is what's showing, its question is answered right there.
+        let prompt = self.shared.lock().unwrap().action_prompt.take();
+        if let (Some(prompt), Some(action)) = (prompt, self.google_action.as_mut()) {
+            action.asking = true;
+            action.prompt = (self.view != View::Web).then_some(prompt);
+        }
         let result = self.shared.lock().unwrap().action_result.take();
         if let Some((state, _act, text)) = result {
             self.page_action_report(&state, &text);
@@ -3094,18 +3191,21 @@ impl eframe::App for DeskApp {
         }
 
         // Only ever click while something the person chose to send is waiting.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let at = self.shared.lock().unwrap().click_at.take();
             let sending = self.google_sending.is_some()
                 || self.image_draft.as_ref().is_some_and(|d| d.sending.is_some());
             if let (Some((x, y)), true, Some(wv)) = (at, sending, &self.webview) {
+                #[cfg(target_os = "macos")]
                 mac_click(wv, x * self.zoom(), y * self.zoom());
+                #[cfg(target_os = "linux")]
+                wv.click(x * self.zoom(), y * self.zoom());
                 let _ = wv.focus_parent();
             }
         }
 
-        if self.picker_uses_page() || self.archive_chosen.is_some() {
+        if self.picker_uses_page() || self.archive_chosen.is_some() || self.google_action.is_some() {
             let at = self.shared.lock().unwrap().new_chat_click.take();
             if let (Some((x, y)), Some(wv)) = (at, &self.webview) {
                 #[cfg(target_os = "macos")]
@@ -3116,7 +3216,7 @@ impl eframe::App for DeskApp {
                     cdp::click(&wv.webview(), x, y);
                 }
                 #[cfg(target_os = "linux")]
-                let _ = (x, y, wv);
+                wv.click(x * self.zoom(), y * self.zoom());
             }
         }
 
@@ -3364,6 +3464,7 @@ impl eframe::App for DeskApp {
                 self.editing = Some((key, target_ms, original, text));
             }
         }
+        self.google_question(&ctx);
         self.photo_viewer(&ctx);
         self.sync_page_list();
         let dark = self.palette(&ctx).dark;
@@ -3995,7 +4096,8 @@ fn photo_layout(m: &signal::Message) -> Vec<egui::TextureId> {
 }
 
 /// One message bubble with the message it quotes (if it's a reply) and its reactions. Hovering
-/// shows small buttons beside it: a smiley that offers quick reactions (`can_react`) and a
+/// shows small buttons beside it: a smiley that offers quick reactions (`choices`, empty when
+/// it can't be reacted to) and a
 /// Reply arrow (`can_reply`). Returns what was picked.
 fn bubble(
     ui: &mut egui::Ui,
@@ -4003,10 +4105,11 @@ fn bubble(
     pal: &Palette,
     time: &str,
     mark: Option<signal::Status>,
-    can_react: bool,
+    choices: &[&str],
     can_reply: bool,
     previews: &Previews,
 ) -> Option<BubbleAction> {
+    let can_react = !choices.is_empty();
     let max_w = (ui.available_width() * 0.72).max(140.0);
     // A file's name isn't a link to preview.
     let link = if m.attachment_only { LinkView::None } else { bubble_link(m, previews) };
@@ -4040,7 +4143,6 @@ fn bubble(
             .map(|l| p.layout_no_wrap(l.to_owned(), FontId::proportional(text_size), color).size().x)
             .fold(0.0f32, f32::max),
         p.layout_no_wrap(time.to_owned(), FontId::proportional(10.5), color).size().x,
-        p.layout_no_wrap(m.sender.clone(), FontId::new(12.0, bold()), color).size().x,
         // A quoted message: its writer and (one line of) its text, inside the quote box.
         m.quote.as_ref().map_or(0.0, |(who, text)| {
             let first = text.replace('\n', " ");
@@ -4085,6 +4187,14 @@ fn bubble(
             })
             .collect()
     };
+    // In group chats, who wrote it, above the message.
+    if !m.sender.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(&m.sender).size(12.0).family(bold()).color(pal.accent));
+        });
+    }
     let row = ui.horizontal(|ui| {
         let mut buttons = Vec::new();
         if m.outgoing {
@@ -4108,9 +4218,6 @@ fn bubble(
                 ui.set_width(content_w);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if !m.sender.is_empty() {
-                        ui.label(egui::RichText::new(&m.sender).size(12.0).family(bold()).color(color));
-                    }
                     if let Some((who, text)) = &m.quote {
                         // The message this one replies to, in a tinted box with a bar on its left.
                         let tint = if m.outgoing || pal.dark {
@@ -4204,7 +4311,7 @@ fn bubble(
             }
         }
         if tool == Tool::Edit {
-            if resp.on_hover_text(if can_react { "Edit message" } else { "Edit in Google Messages if available" }).clicked() {
+            if resp.on_hover_text(if can_react && choices != GOOGLE_REACTIONS { "Edit message" } else { "Edit in Google Messages if available" }).clicked() {
                 picked = Some(BubbleAction::Edit);
             }
             continue;
@@ -4222,7 +4329,7 @@ fn bubble(
             .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::BOTTOM_END])
             .show(|ui| {
                 ui.horizontal(|ui| {
-                    for e in QUICK_REACTIONS {
+                    for e in choices {
                         let chosen = m.mine.as_deref() == Some(*e);
                         let b = egui::Button::new(egui::RichText::new(*e).size(22.0))
                             .frame(chosen)
@@ -4273,11 +4380,20 @@ fn bubble(
             let r = Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, chip_h));
             x += w + gap;
             let id = egui::Id::unique(("reaction", m.time_ms, m.author.as_str(), e.as_str()));
-            let resp = ui.interact(r, id, if can_react { Sense::click() } else { Sense::hover() });
+            // Google's own list limits which of its badges can be chosen.
+            let google = choices == GOOGLE_REACTIONS;
+            let usable = can_react && (!google || choices.contains(&e.as_str()));
+            let resp = ui.interact(r, id, if usable { Sense::click() } else { Sense::hover() });
             let mine = m.mine.as_deref() == Some(e.as_str());
             let p = ui.painter();
             p.galley(r.center() - g.size() / 2.0, g, v.text_color());
-            let resp = resp.on_hover_text(if mine { "Your reaction (click to take back)" } else { "Add this reaction" });
+            let resp = resp.on_hover_text(match (usable, google, mine) {
+                (false, _, _) => "Reaction",
+                // The page doesn't say which reactions are this account's.
+                (true, true, _) => "Add or take back this reaction",
+                (true, false, true) => "Your reaction (click to take back)",
+                (true, false, false) => "Add this reaction",
+            });
             if resp.clicked() {
                 picked = Some(BubbleAction::React(e));
             }
@@ -4841,6 +4957,9 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
         let mut moved = item(false, true, "Thanks! Could we move it to 9:30?", "4:20 PM", "");
         moved.status = signal::Status::Read;
         answer.quote = "Dentist office: Reminder: appointment tomorrow at 9:30".into();
+        let mut reminder = item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", "");
+        reminder.key = "sample-reacted".into();
+        reminder.reactions = vec![("👍".into(), 2), ("😡".into(), 1)];
         let conv = GoogleConv {
             id: "s1".into(),
             found: true,
@@ -4851,7 +4970,7 @@ fn fill_samples(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>, signal: &Signa
                 item(true, false, "Today", "", ""),
                 item(false, false, "Done 👍 Here is the map to our new office: https://example.com/maps/new-office/parking-and-entrance", "8:02 AM", ""),
                 item(false, false, "", "8:02 AM", "Photo"),
-                item(false, false, "Reminder: appointment tomorrow at 9:30", "8:05 AM", ""),
+                reminder,
                 answer,
             ],
         };

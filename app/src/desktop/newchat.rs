@@ -7,7 +7,48 @@ pub type Contact = (String, String, String);
 
 pub(super) enum Picker {
     Platform,
-    Contacts { source: Source, query: String, asked: Instant, opened: Instant, starting: bool },
+    /// `group` is set while a group is being put together. Its people all come from this one
+    /// service: leaving the service's list drops them.
+    Contacts { source: Source, query: String, asked: Instant, opened: Instant, starting: bool, group: Option<Group> },
+}
+
+#[derive(Default)]
+pub(super) struct Group {
+    name: String,
+    members: Vec<Contact>,
+    /// When Google's page was asked to make it.
+    asked: Option<Instant>,
+}
+
+/// Fewest people, besides this account, that make a group.
+const GROUP_MIN: usize = 2;
+
+/// The name to find on Google's page: none for a number that was typed in.
+fn page_name(person: &Contact) -> &str {
+    if person.1 == person.2 { "" } else { &person.1 }
+}
+
+/// Adds the person, or takes them out again.
+fn toggle(members: &mut Vec<Contact>, person: Contact) {
+    match members.iter().position(|m| *m == person) {
+        Some(i) => {
+            members.remove(i);
+        }
+        None => members.push(person),
+    }
+}
+
+/// "ok|<chat id>|<1 when named>" or "fail|<why>" from Google's page.
+pub fn parse_group_result(body: &str) -> Result<(String, bool), String> {
+    let (state, rest) = body.split_once('|').unwrap_or((body, ""));
+    if state != "ok" {
+        return Err(rest.chars().take(200).collect());
+    }
+    let (id, named) = rest.split_once('|').unwrap_or((rest, ""));
+    if !crate::combined::safe_id(id) {
+        return Err("the group didn't open".into());
+    }
+    Ok((id.to_owned(), named == "1"))
 }
 
 /// Contacts whose name or number contains `needle`, by name.
@@ -70,7 +111,67 @@ impl DeskApp {
         self.new_google_chat();
     }
 
+    /// Opens a Google chat that was just made on the page.
+    fn open_new_google_chat(&mut self, id: String, name: String) {
+        self.picker = None;
+        self.new_chat_id = Some((id.clone(), name));
+        self.view = View::GoogleChat(id);
+        self.web_requested = false;
+        self.compose.clear();
+        self.google_notice = None;
+        self.google_opened = Some(Instant::now());
+        self.focus_compose = true;
+    }
+
+    fn open_new_signal_chat(&mut self, key: String) {
+        self.picker = None;
+        self.web_requested = false;
+        self.view = View::SignalChat(key.clone());
+        self.compose.clear();
+        self.reply_to = None;
+        self.signal.send(Command::Open(Some(key)));
+        self.focus_compose = true;
+    }
+
+    /// What became of a group that was asked for.
+    fn group_results(&mut self) {
+        let made = self.signal.lock().created_group.take();
+        if let Some(key) = made {
+            self.open_new_signal_chat(key);
+        }
+        let google = self.shared.lock().unwrap().new_group.take();
+        let waiting = match &self.picker {
+            Some(Picker::Contacts { source: Source::Messages, group: Some(g), .. }) => g.asked,
+            _ => None,
+        };
+        let Some(asked) = waiting else { return };
+        let google = google.or_else(|| {
+            (asked.elapsed() > Duration::from_secs(45)).then(|| Err("the page didn't answer".to_owned()))
+        });
+        match google {
+            Some(Ok((id, named))) => {
+                let wanted = match &self.picker {
+                    Some(Picker::Contacts { group: Some(g), .. }) => g.name.trim().to_owned(),
+                    _ => String::new(),
+                };
+                let name = if named && !wanted.is_empty() { wanted.clone() } else { "New group".to_owned() };
+                self.open_new_google_chat(id, name);
+                if !named && !wanted.is_empty() {
+                    self.notice("Group created without the name: Google only names RCS group chats.");
+                }
+            }
+            Some(Err(why)) => {
+                // Left on the page as it stands, so nothing chosen there is lost.
+                self.picker = None;
+                self.show_web();
+                self.notice(format!("The group couldn't be created from here ({why}). Finish it on Google's page."));
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn picker_dialog(&mut self, ctx: &egui::Context) {
+        self.group_results();
         // What the page said about a chat being started.
         let started = self.shared.lock().unwrap().new_chat.take();
         if let (Some(id), true) = (&started, self.picker_uses_page()) {
@@ -79,18 +180,12 @@ impl DeskApp {
                 self.notice("That chat couldn't be started from here. Choose the person on Google's page.");
             } else {
                 let name = self.picked_name.clone().unwrap_or_default();
-                self.picker = None;
-                self.new_chat_id = Some((id.clone(), name));
-                self.view = View::GoogleChat(id.clone());
-                self.web_requested = false;
-                self.compose.clear();
-                self.google_notice = None;
-                self.google_opened = Some(Instant::now());
-                self.focus_compose = true;
+                self.open_new_google_chat(id.clone(), name);
             }
         }
         let Some(mut picker) = self.picker.take() else { return };
         let (mut cancel, mut back, mut page) = (false, false, false);
+        let (mut new_group, mut create) = (false, false);
         let mut chose_source = None;
         let mut chose: Option<Contact> = None;
         let signal_ready = self.signal.lock().link == Link::Ready;
@@ -122,12 +217,40 @@ impl DeskApp {
                     ui.add_space(6.0);
                     cancel = ui.button("Cancel").clicked();
                 }
-                Picker::Contacts { source, query, starting, .. } => {
+                Picker::Contacts { source, query, starting, group, .. } => {
                     let google = *source == Source::Messages;
-                    ui.heading(if google { "New text message" } else { "New Signal message" });
+                    ui.heading(match (group.is_some(), google) {
+                        (true, true) => "New Google Messages group",
+                        (true, false) => "New Signal group",
+                        (false, true) => "New text message",
+                        (false, false) => "New Signal message",
+                    });
                     ui.add_space(6.0);
+                    let busy = *starting || group.as_ref().is_some_and(|g| g.asked.is_some());
+                    if let Some(g) = group.as_mut() {
+                        ui.add_enabled(!busy, egui::TextEdit::singleline(&mut g.name).desired_width(f32::INFINITY)
+                            .char_limit(if google { 100 } else { 32 })
+                            .hint_text(if google { "Group name (RCS groups only)" } else { "Group name" }));
+                        ui.add_space(4.0);
+                        let mut drop = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, m) in g.members.iter().enumerate() {
+                                if ui.add_enabled(!busy, egui::Button::new(format!("{}  ✕", m.1)))
+                                    .on_hover_text("Remove from the group")
+                                    .clicked()
+                                {
+                                    drop = Some(i);
+                                }
+                            }
+                        });
+                        if let Some(i) = drop {
+                            g.members.remove(i);
+                        }
+                        ui.add_space(4.0);
+                    }
                     let search = ui.add(egui::TextEdit::singleline(query).desired_width(f32::INFINITY)
                         .hint_text(if google { "Name or phone number" } else { "Search contacts" }));
+                    // The name box keeps the keyboard once it has it.
                     if search.gained_focus() || ui.memory(|m| m.focused().is_none()) {
                         search.request_focus();
                     }
@@ -138,15 +261,17 @@ impl DeskApp {
                     };
                     // Google's page does its own searching.
                     let shown = matching(&contacts, if google { "" } else { query });
-                    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                        if *starting {
-                            ui.label("Opening the chat…");
+                    egui::ScrollArea::vertical().max_height(if group.is_some() { 240.0 } else { 320.0 })
+                        .auto_shrink([false, true]).show(ui, |ui| {
+                        if busy {
+                            ui.label(if group.is_some() { "Creating the group…" } else { "Opening the chat…" });
                             return;
                         }
-                        if google && is_number(query)
-                            && ui.button(format!("Message {}", query.trim())).clicked()
-                        {
-                            chose = Some((String::new(), String::new(), query.trim().to_owned()));
+                        if google && is_number(query) {
+                            let label = if group.is_some() { "Add" } else { "Message" };
+                            if ui.button(format!("{label} {}", query.trim())).clicked() {
+                                chose = Some((String::new(), String::new(), query.trim().to_owned()));
+                            }
                         }
                         if shown.is_empty() {
                             ui.label(egui::RichText::new(if google {
@@ -158,7 +283,10 @@ impl DeskApp {
                             }).weak());
                         }
                         for c in &shown {
-                            let text = if c.2.is_empty() || c.2 == c.1 { c.1.clone() } else { format!("{}   {}", c.1, c.2) };
+                            let mut text = if c.2.is_empty() || c.2 == c.1 { c.1.clone() } else { format!("{}   {}", c.1, c.2) };
+                            if group.as_ref().is_some_and(|g| g.members.contains(c)) {
+                                text = format!("✔ {text}");
+                            }
                             if ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(360.0, 28.0))).clicked() {
                                 chose = Some((*c).clone());
                             }
@@ -168,8 +296,18 @@ impl DeskApp {
                     ui.horizontal(|ui| {
                         back = ui.button("Back").clicked();
                         cancel = ui.button("Cancel").clicked();
-                        if google {
-                            page = ui.button("Open Google's page").on_hover_text("For group chats").clicked();
+                        if let Some(g) = group.as_ref() {
+                            // Signal groups always have a name.
+                            let ready = !busy && g.members.len() >= GROUP_MIN && (google || !g.name.trim().is_empty());
+                            let why = if google { "Choose at least 2 people" } else { "Name the group and choose at least 2 people" };
+                            create = ui.add_enabled(ready, egui::Button::new("Create group"))
+                                .on_disabled_hover_text(why)
+                                .clicked();
+                        } else {
+                            new_group = ui.button("New group").clicked();
+                            if google {
+                                page = ui.button("Open Google's page").clicked();
+                            }
                         }
                     });
                 }
@@ -177,8 +315,8 @@ impl DeskApp {
         });
         cancel |= modal.should_close();
 
-        if let Picker::Contacts { source: Source::Messages, query, asked, opened, starting } = &mut picker {
-            if !*starting && asked.elapsed() > Duration::from_millis(600) {
+        if let Picker::Contacts { source: Source::Messages, query, asked, opened, starting, group } = &mut picker {
+            if !*starting && group.as_ref().is_none_or(|g| g.asked.is_none()) && asked.elapsed() > Duration::from_millis(600) {
                 *asked = Instant::now();
                 self.script(format!("window.__smsDeskContacts&&window.__smsDeskContacts({})", js_string(query)));
             }
@@ -201,6 +339,37 @@ impl DeskApp {
         } else if back {
             self.close_picker();
             self.picker = Some(Picker::Platform);
+        } else if new_group {
+            if let Some(Picker::Contacts { group, query, .. }) = &mut self.picker {
+                *group = Some(Group::default());
+                query.clear();
+            }
+        } else if create {
+            let mut signal = None;
+            let mut script = None;
+            if let Some(Picker::Contacts { source, group: Some(g), .. }) = &mut self.picker {
+                if *source == Source::Signal {
+                    signal = Some((g.name.trim().to_owned(), g.members.iter().map(|m| m.0.clone()).collect()));
+                } else {
+                    g.asked = Some(Instant::now());
+                    let people: Vec<String> = g.members.iter()
+                        .map(|m| format!("[{},{}]", js_string(page_name(m)), js_string(&m.2)))
+                        .collect();
+                    script = Some(format!(
+                        "window.__smsDeskStartGroup&&window.__smsDeskStartGroup([{}],{})",
+                        people.join(","), js_string(g.name.trim())
+                    ));
+                }
+            }
+            if let Some((name, members)) = signal {
+                self.picker = None;
+                self.signal.send(Command::CreateGroup { name, members });
+                self.notice("Creating the group…");
+            }
+            if let Some(script) = script {
+                self.shared.lock().unwrap().new_group = None;
+                self.script(script);
+            }
         } else if let Some(source) = chose_source {
             if !self.sample_chats {
                 self.shared.lock().unwrap().contacts.clear();
@@ -211,9 +380,15 @@ impl DeskApp {
                 asked: Instant::now() - Duration::from_secs(1),
                 opened: Instant::now(),
                 starting: false,
+                group: None,
             });
         } else if let Some((key, name, number)) = chose {
-            if key.is_empty() {
+            if let Some(Picker::Contacts { group: Some(g), query, .. }) = &mut self.picker {
+                // A typed number has no name; the list shows it by its number.
+                let shown = if name.is_empty() { number.clone() } else { name };
+                toggle(&mut g.members, (key, shown, number));
+                query.clear();
+            } else if key.is_empty() {
                 self.picked_name = Some(if name.is_empty() { number.clone() } else { name.clone() });
                 if let Some(Picker::Contacts { starting, .. }) = &mut self.picker {
                     *starting = true;
@@ -223,13 +398,7 @@ impl DeskApp {
                     js_string(&name), js_string(&number)
                 ));
             } else {
-                self.picker = None;
-                self.web_requested = false;
-                self.view = View::SignalChat(key.clone());
-                self.compose.clear();
-                self.reply_to = None;
-                self.signal.send(Command::Open(Some(key)));
-                self.focus_compose = true;
+                self.open_new_signal_chat(key);
             }
         }
     }
@@ -238,6 +407,26 @@ impl DeskApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_people_are_picked_and_dropped() {
+        let ann = (String::new(), "Ann".to_owned(), "555".to_owned());
+        assert_eq!(page_name(&ann), "Ann");
+        assert_eq!(page_name(&(String::new(), "555".to_owned(), "555".to_owned())), "");
+        let mut members = Vec::new();
+        toggle(&mut members, ann.clone());
+        assert_eq!(members.len(), 1);
+        toggle(&mut members, ann);
+        assert!(members.is_empty());
+    }
+
+    #[test]
+    fn google_group_results() {
+        assert_eq!(parse_group_result("ok|17|1"), Ok(("17".to_owned(), true)));
+        assert_eq!(parse_group_result("ok|17|0"), Ok(("17".to_owned(), false)));
+        assert!(parse_group_result("ok||1").is_err());
+        assert_eq!(parse_group_result("fail|no button"), Err("no button".to_owned()));
+    }
 
     #[test]
     fn contacts_are_searched_by_name_or_number() {

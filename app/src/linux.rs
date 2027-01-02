@@ -201,6 +201,10 @@ impl WebView {
             settings.set_property("gtk-application-prefer-dark-theme", &dark);
         }
     }
+    /// A real click at this point of the page, for Google's controls that ignore scripted ones.
+    pub fn click(&self, x: f64, y: f64) {
+        click(&self.page, x, y);
+    }
     pub fn reload(&self) {
         self.page.reload();
     }
@@ -238,6 +242,69 @@ impl WebView {
             },
         );
     }
+}
+
+/// Presses and releases the left button on the page itself. WebKit takes these as the
+/// person's own (the page sees `isTrusted`), and the pointer doesn't move.
+fn click(page: &webkit2gtk::WebView, x: f64, y: f64) {
+    let Some(window) = page.window() else { return };
+    // The events say they come from the pointer, which GTK requires of a button event.
+    let pointer = unsafe {
+        let display = gdk::ffi::gdk_display_get_default();
+        (!display.is_null()).then(|| gdk::ffi::gdk_device_manager_get_client_pointer(gdk::ffi::gdk_display_get_device_manager(display)))
+    };
+    for kind in [gdk::ffi::GDK_BUTTON_PRESS, gdk::ffi::GDK_BUTTON_RELEASE] {
+        // The event owns a reference to the window, which gdk_event_free gives back.
+        unsafe {
+            let event = gdk::ffi::gdk_event_new(kind);
+            let button = event as *mut gdk::ffi::GdkEventButton;
+            let window: *mut gdk::ffi::GdkWindow = window.to_glib_full();
+            (*button).window = window;
+            (*button).button = 1;
+            (*button).x = x;
+            (*button).y = y;
+            if let Some(pointer) = pointer.filter(|p| !p.is_null()) {
+                gdk::ffi::gdk_event_set_device(event, pointer);
+            }
+            gtk::ffi::gtk_widget_event(page.upcast_ref::<gtk::Widget>().to_glib_none().0, event);
+            gdk::ffi::gdk_event_free(event);
+        }
+    }
+}
+
+/// Needs an X display: `xvfb-run cargo test --features click-test -- --ignored`. Off by
+/// default, as having it in the ordinary test program makes that crash as it exits.
+#[cfg(all(test, feature = "click-test"))]
+#[test]
+#[ignore]
+fn a_real_click_is_trusted_by_the_page() {
+    gtk::init().unwrap();
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_default_size(300, 200);
+    let page = webkit2gtk::WebView::new();
+    window.add(&page);
+    window.show_all();
+    // As the app has it behind a native chat: mapped, but clipped to nothing.
+    page.window()
+        .unwrap()
+        .shape_combine_region(Some(&gtk::cairo::Region::create()), 0, 0);
+    page.load_html(
+        "<button style='position:fixed;left:0;top:0;width:200px;height:100px' \
+         onclick=\"document.title=event.isTrusted?'trusted':'scripted'\">Send</button>",
+        None,
+    );
+    let spin = || {
+        for _ in 0..300 {
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    spin();
+    click(&page, 100.0, 50.0);
+    spin();
+    assert_eq!(page.title().as_deref(), Some("trusted"));
 }
 
 pub fn pump(ctx: &egui::Context) {
